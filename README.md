@@ -137,12 +137,13 @@ connection; the site uses the pooled one.
 | Var | |
 |---|---|
 | `DATABASE_URL` | Neon pooled connection string. |
-| `SITE_URL` | `https://tape-nick-21c4.vercel.app` (or a custom domain added to the project). |
+| `SITE_URL` | `https://ai-tape.vercel.app` (or a custom domain added to the project). |
 | `BASE_PATH` | Unset. Set it (e.g. `/tape`) only to serve the site under a path behind another site's rewrite. |
 | `S3_PUBLIC_BASE` | Only with `CHART_STORE=s3` on the box. |
 
-The site is standalone at `https://tape-nick-21c4.vercel.app`. A custom domain later is a domain added to the `tape`
-project plus `SITE_URL` on both projects.
+The site is standalone at `https://ai-tape.vercel.app`, a domain on the `tape` project. The original
+`https://tape-nick-21c4.vercel.app` still serves it, so earlier links keep working. A custom domain later is a domain
+added to the `tape` project plus `SITE_URL` on both projects.
 
 **Charts** default to `CHART_STORE=db`: PNG bytes in the `charts` table, pruned so a small Neon plan holds them.
 Daily, event, and daily-hour charts are kept forever; other hourly cards are kept 30 days and market panels 2
