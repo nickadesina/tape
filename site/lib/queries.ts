@@ -109,9 +109,16 @@ export async function definitions(): Promise<Record<string, unknown>> {
   return Object.fromEntries(r.map((x) => [x.key, x.value]));
 }
 
-export async function lastSweep(): Promise<{ hour: Date; finished_at: Date | null; addresses: number | null } | null> {
-  const r = await sql`select hour, finished_at, addresses from sweeps where finished_at is not null order by hour desc limit 1`;
-  return (r[0] as { hour: Date; finished_at: Date | null; addresses: number | null }) ?? null;
+type Sweep = { hour: Date; finished_at: Date | null; addresses: number | null; known: number | null };
+
+// `addresses` is the address-dex pairs read again in that hour (the ones that
+// traded); `known` is every pair whose state the snapshot carries.
+export async function lastSweep(): Promise<Sweep | null> {
+  // Read through jsonb so the site also builds against a database the worker has not migrated yet.
+  const r = await sql`
+    select hour, finished_at, addresses, (to_jsonb(s) ->> 'known')::int as known
+    from sweeps s where finished_at is not null order by hour desc limit 1`;
+  return (r[0] as Sweep) ?? null;
 }
 
 export async function metricNames(): Promise<string[]> {

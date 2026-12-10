@@ -4,6 +4,20 @@
 
 export const CHANGELOG: { date: string; change: string }[] = [
   {
+    date: "2026-12-10",
+    change:
+      "The hourly snapshot now carries every known address. Since 8 November the hourly sweep had been running out of " +
+      "request budget and covering about 14,000 of some 170,000 address-dex pairs, so coverage and every cohort " +
+      "series from then to this date understate; the hourly series also stopped at 7 December 19:00 UTC, and only " +
+      "the last three days of that gap were filled in afterwards, from the same partial snapshots. From this date " +
+      "each hour re-reads the addresses that traded and carries the others forward, and the spare budget re-reads " +
+      "everyone in turn. Coverage and the series step up at this hour for that reason alone. Bots: holding time is " +
+      "now matched within each UTC day and weighted by dollar size, and the rule reads finished UTC days. Stress " +
+      "test: two listings of one name share a book, and the validation replay runs hour by hour and compares within " +
+      "the market that fell; earlier replays no longer count toward the gate. Raw fills are kept 3 days and hourly " +
+      "snapshots 8 days (the 15:00 ET snapshot of every day is kept).",
+  },
+  {
     date: "2026-11-05",
     change:
       "AI Leverage Map. New markets: xyz:KIOXIA and xyz:WDC join memory names; xyz:TSM, xyz:AVGO and xyz:MRVL join " +

@@ -6,9 +6,10 @@ cards and tells the operator.
            recent drawdowns, then run every scenario on that sweep's
            positions and that hour's books. The operator gets the card in
            Telegram either way.
-  replay   take the sweep before each recorded drawdown, apply the realized
-           move, and compare the predicted forced selling with the
-           liquidations the tape confirmed from userFillsByTime.
+  replay   walk each recorded drawdown hour by hour from the stored
+           snapshots, and compare the liquidations the model predicts in
+           the market that fell with the ones the tape confirmed from
+           userFillsByTime.
   release  publication is gated: complex coverage at the bar, the model
            validated on recorded episodes, and a person's wording review.
            `tape stress-release <date>` is that person's act; it refuses
@@ -51,7 +52,10 @@ def load_refs(conn, hour: datetime) -> dict[str, float]:
     return {r["coin"]: r["mark"] for r in rows}
 
 
-def load_accounts(conn, hour: datetime) -> list[stress.Account]:
+def load_accounts(conn, hour: datetime, coin: str | None = None) -> list[stress.Account]:
+    """Every account in the hour's snapshot, or with `coin` only the accounts
+    that hold that market (with all their positions)."""
+    only = "and s.address in (select address from snapshots where hour = %s and coin = %s)" if coin else ""
     rows = conn.execute(
         """select s.address, m.dex, s.coin, s.size, s.position_value, s.margin_type, s.liq_px, s.margin_used,
                   m.max_leverage, a.cross_value, a.cross_maintenance, h.mark
@@ -59,8 +63,9 @@ def load_accounts(conn, hour: datetime) -> list[stress.Account]:
            join markets m on m.coin = s.coin
            left join market_hours h on h.coin = s.coin and h.hour = s.hour
            left join accounts a on a.hour = s.hour and a.address = s.address and a.dex = m.dex
-           where s.hour = %s""",
-        (hour,),
+           where s.hour = %s """
+        + only,
+        (hour, hour, coin) if coin else (hour,),
     ).fetchall()
     by: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for r in rows:
@@ -163,6 +168,18 @@ def scenarios(
     return out
 
 
+def listings(g: Graph | None, refs: dict[str, float]) -> dict[str, str]:
+    """Market -> name, for names the graph gives more than one live listing."""
+    if g is None:
+        return {}
+    out = {}
+    for n in g.nodes.values():
+        ms = [m for m in n.markets if m in refs]
+        if len(ms) > 1:
+            out.update({m: n.key for m in ms})
+    return out
+
+
 def complex_coverage(conn, hour: datetime) -> float | None:
     r = conn.execute(
         "select value from series where subject = 'complex' and metric = 'coverage' and hour = %s", (hour,)
@@ -173,15 +190,36 @@ def complex_coverage(conn, hour: datetime) -> float | None:
 # ---- validation ------------------------------------------------------------
 
 
+def _snapshot_hours(conn, start: datetime, end: datetime) -> list[datetime]:
+    """Hours in [start, end] whose snapshot is still stored."""
+    rows = conn.execute(
+        """select w.hour from sweeps w
+           where w.finished_at is not null and w.hour >= %s and w.hour <= %s
+             and exists (select 1 from snapshots p where p.hour = w.hour)
+           order by w.hour""",
+        (start, end),
+    ).fetchall()
+    return [r["hour"] for r in rows]
+
+
 def replay(conn, s: Settings, lookback_days: int | None = None) -> list[dict]:
-    """Replay every recorded drawdown in the window that starts at a finished
-    sweep. Upserts stress_replays; returns the rows."""
+    """Replay each recent drawdown hour by hour and compare, in the market that
+    fell, the liquidations the model predicts with the ones the tape recorded.
+
+    For every hour from the episode's start to its trough the model takes the
+    latest stored snapshot at or before that hour and moves prices to where
+    they went during the hour: the fallen market to its lowest trade, the rest
+    to their next mark. A position predicted liquidated once is not counted
+    again. Recorded liquidations are those in the same market, over the same
+    hours, by addresses a snapshot showed holding it: a position opened and
+    liquidated between two snapshots is outside what the model could see, and
+    is reported in the detail, not in the comparison.
+
+    Episodes are limited to the days that still have hourly snapshots; older
+    rows stay as they were computed. Upserts stress_replays; returns the rows."""
     v = s.t("stress", "validation")
-    lookback = int(lookback_days or v["lookback_days"])
-    since = utcnow() - timedelta(days=lookback)
-    swept = {
-        r["hour"] for r in conn.execute("select hour from sweeps where finished_at is not null and hour > %s", (since,))
-    }
+    days = min(int(lookback_days or v["lookback_days"]), int(s.t("retention", "snapshot_hourly_days")))
+    since = utcnow() - timedelta(days=days)
     marks: dict[str, list[tuple]] = defaultdict(list)
     for r in conn.execute(
         """select h.coin, h.hour, h.mark from market_hours h join markets m on m.coin = h.coin
@@ -189,50 +227,86 @@ def replay(conn, s: Settings, lookback_days: int | None = None) -> list[dict]:
         (since,),
     ):
         marks[r["coin"]].append((r["hour"], r["mark"]))
-    episodes = [e for e in stress.find_drawdowns(marks, float(v["min_move"]), int(v["window_h"])) if e[1] in swept]
+    mark_at = {(c, h): m for c, pts in marks.items() for h, m in pts}
+    episodes = stress.find_drawdowns(marks, float(v["min_move"]), int(v["window_h"]))
     out = []
     for coin, start, trough, move in episodes:
-        refs = load_refs(conn, start)
-        if coin not in refs:
+        stored = _snapshot_hours(conn, start, trough)
+        if not stored or stored[0] != start:
             continue
-        accounts = load_accounts(conn, start)
-        at_trough = load_refs(conn, trough)
-        low = conn.execute(
-            "select min(px) as p from fills where coin = %s and time > %s and time <= %s",
-            (coin, start, trough + timedelta(hours=1)),
-        ).fetchone()["p"]
-        moves = {c: at_trough[c] / r - 1 for c, r in refs.items() if c in at_trough and r}
-        if low:
-            moves[coin] = min(moves.get(coin, 0.0), low / refs[coin] - 1)
-        shock = stress.Shock(f"replay:{coin}@{hour_key(start)}", f"{coin} replay", "replay", moves, (coin,), move)
-        res = stress.run(accounts, refs, {}, shock, walk_books=False)
-        held = {(a.address, p.coin) for a in accounts for p in a.positions}
-        recorded = sum(
-            r["notional"]
+        # The same fall, found from another starting hour by an earlier run, stands.
+        if conn.execute(
+            """select 1 from stress_replays where coin = %s and method = 'v2' and start_hour <> %s
+                 and start_hour <= %s and end_hour >= %s""",
+            (coin, start, trough, start),
+        ).fetchone():
+            continue
+        lows = {
+            r["hour"]: r["low"]
             for r in conn.execute(
-                "select address, coin, notional from liquidations where time > %s and time <= %s",
-                (start, trough + timedelta(hours=1)),
+                "select hour, low from fill_hours where coin = %s and hour >= %s and hour <= %s", (coin, start, trough)
             )
-            if (r["address"], r["coin"]) in held
-        )
+        }
+        hour_1 = timedelta(hours=1)
+        seen: set[str] = set()  # addresses already predicted liquidated in this market
+        held: set[str] = set()
+        predicted, hit_accounts, used = 0.0, 0, 0
+        accounts: list[stress.Account] = []
+        refs: dict[str, float] = {}
+        h = start
+        while h <= trough:
+            if h in stored:
+                refs = load_refs(conn, h)
+                accounts = load_accounts(conn, h, coin=coin) if coin in refs else []
+                held |= {a.address for a in accounts}
+                used += 1
+            h, at = h + hour_1, h
+            if not refs.get(coin):
+                continue
+            moves = {c: mark_at[(c, h)] / r - 1 for c, r in refs.items() if (c, h) in mark_at and r}
+            low = min(
+                (x for x in (lows.get(at), mark_at.get((coin, h)), mark_at.get((coin, at))) if x), default=refs[coin]
+            )
+            moves[coin] = low / refs[coin] - 1
+            shock = stress.Shock(f"replay:{coin}@{hour_key(at)}", f"{coin} replay", "replay", moves, (coin,), move)
+            res = stress.run([a for a in accounts if a.address not in seen], refs, {}, shock, walk_books=False)
+            for address, c, usd in res.liquidated:
+                if c == coin and address not in seen:
+                    seen.add(address)
+                    predicted += usd
+                    hit_accounts += 1
+        recorded = recorded_all = 0.0
+        for r in conn.execute(
+            "select address, notional from liquidations where coin = %s and time > %s and time <= %s",
+            (coin, start, trough + hour_1),
+        ):
+            recorded_all += r["notional"]
+            if r["address"] in held:
+                recorded += r["notional"]
         row = {
             "start_hour": start,
             "end_hour": trough,
             "coin": coin,
             "move": move,
-            "predicted_usd": res.forced_usd,
+            "predicted_usd": predicted,
             "recorded_usd": recorded,
-            "ratio": res.forced_usd / recorded if recorded else None,
-            "within": stress.within(res.forced_usd, recorded, float(v["tolerance"])),
-            "detail": {"accounts_hit": res.accounts_hit, "positions_hit": res.positions_hit, "moves": moves},
+            "ratio": predicted / recorded if recorded else None,
+            "within": stress.within(predicted, recorded, float(v["tolerance"])),
+            "detail": {
+                "accounts_hit": hit_accounts,
+                "holders_seen": len(held),
+                "snapshots_used": used,
+                "recorded_all_usd": recorded_all,
+            },
         }
         conn.execute(
-            """insert into stress_replays (start_hour, end_hour, coin, move, predicted_usd, recorded_usd, ratio, within, detail)
+            """insert into stress_replays (start_hour, end_hour, coin, move, predicted_usd, recorded_usd, ratio, within,
+                 detail, method)
                values (%(start_hour)s, %(end_hour)s, %(coin)s, %(move)s, %(predicted_usd)s, %(recorded_usd)s,
-                       %(ratio)s, %(within)s, %(detail)s)
+                       %(ratio)s, %(within)s, %(detail)s, 'v2')
                on conflict (start_hour, coin) do update set end_hour = excluded.end_hour, move = excluded.move,
                  predicted_usd = excluded.predicted_usd, recorded_usd = excluded.recorded_usd, ratio = excluded.ratio,
-                 within = excluded.within, detail = excluded.detail, created_at = now()""",
+                 within = excluded.within, detail = excluded.detail, method = 'v2', created_at = now()""",
             {**row, "detail": json.dumps(row["detail"], default=str)},
         )
         out.append(row)
@@ -243,10 +317,12 @@ def replay(conn, s: Settings, lookback_days: int | None = None) -> list[dict]:
 
 def validation(conn, s: Settings) -> dict:
     """The model gate: of the recent episodes with enough recorded liquidations,
-    enough land within tolerance."""
+    enough land within tolerance. Only hour-by-hour replays count: the first
+    method held one snapshot still for a day and compared across every market,
+    which measured how much positions change in a day, not the model."""
     v = s.t("stress", "validation")
     rows = conn.execute(
-        """select within from stress_replays where recorded_usd >= %s and start_hour > %s
+        """select within from stress_replays where method = 'v2' and recorded_usd >= %s and start_hour > %s
            order by start_hour desc""",
         (float(v["min_recorded_usd"]), utcnow() - timedelta(days=int(v["lookback_days"]))),
     ).fetchall()
@@ -302,6 +378,15 @@ def _run_week(conn, s: Settings, day: date, hour: datetime, send: bool) -> dict:
     replay(conn, s)
     gates = validation(conn, s)
     cov = complex_coverage(conn, hour)
+    if cov is None:  # the metrics job has not reached this hour yet
+        from . import metrics
+
+        try:
+            metrics.run(conn, s, [hour], render=False)
+        except Exception:
+            conn.rollback()
+            log.exception("metrics for %s failed; the coverage gate stays shut", hour_key(hour))
+        cov = complex_coverage(conn, hour)
     floor = float(s.t("coverage", "post_min"))
     gates["coverage_ok"] = cov is not None and cov >= floor
     gates["coverage"] = cov
@@ -318,9 +403,10 @@ def _run_week(conn, s: Settings, day: date, hour: datetime, send: bool) -> dict:
     closes = load_closes(conn, since=day - timedelta(days=int(s.t("stress", "beta_days")) + 5))
     shocks = scenarios(s, g, refs, closes, day)
     max_rounds = int(s.t("stress", "max_rounds"))
+    groups = listings(g, refs)
     results = []
     for sh in shocks:
-        thick, mid, thin = stress.run_range(accounts, refs, books, scales, sh, max_rounds)
+        thick, mid, thin = stress.run_range(accounts, refs, books, scales, sh, max_rounds, groups)
         results.append((sh, thick, mid, thin))
 
     with conn.cursor() as cur:

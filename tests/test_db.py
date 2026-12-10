@@ -6,6 +6,7 @@ import dataclasses
 import os
 from datetime import UTC, datetime, timedelta
 
+import psycopg
 import pytest
 
 from tape import daily, metrics
@@ -172,3 +173,167 @@ def test_market_maker_is_a_bot_and_not_a_whale(conn, s):
     metrics.run(conn, s, render=False)
     r = conn.execute("select is_bot, whale_rank from address_days where address = '0xw00' order by day desc").fetchone()
     assert r["is_bot"] and r["whale_rank"] is None
+
+
+def test_rollups_carry_what_raw_fills_did(conn, s):
+    from tape import rollup
+    from tape.cohorts import HOLD_EDGES, hist_median_floor
+
+    seed(conn, 2)
+    _churn(conn, T0 - timedelta(days=2), 48)
+    assert rollup.fill_hours(conn) == 48
+    h = conn.execute("select * from fill_hours where coin = 'xyz:CRWV' order by hour limit 1").fetchone()
+    assert (h["low"], h["high"], h["fills"], h["volume_usd"]) == (30.0, 30.0, 40, 1200.0)
+    assert rollup.fill_hours(conn) <= 3 * 1  # re-rolls only the last hours, and changes nothing
+    assert conn.execute("select count(*) n from fill_hours").fetchone()["n"] == 48
+
+    done = rollup.address_days(conn, s, upto=T0.date())
+    assert len(done) == 7  # the bot rule's window, empty days included
+    r = conn.execute(
+        "select fills, hold_hist from address_fill_days where address = '0xw00' and day = %s",
+        ((T0 - timedelta(days=1)).date(),),
+    ).fetchone()
+    assert r["fills"] == 960
+    # Every round trip is 1 unit at $30 held 2 minutes: all of it in the 60-120 s bucket.
+    assert r["hold_hist"][HOLD_EDGES.index(120)] == pytest.approx(480 * 30) and sum(r["hold_hist"]) == pytest.approx(
+        480 * 30
+    )
+    assert hist_median_floor(r["hold_hist"]) == 60
+    stats, days = rollup.bot_stats(conn, s, T0.date())
+    assert days == 2 and stats["0xw00"][0] == 1920 and "0xother" in stats
+    assert rollup.address_days(conn, s, upto=T0.date()) == []  # nothing rolled twice
+
+
+def test_a_bad_hour_does_not_block_the_queue(conn, s, monkeypatch):
+    seed(conn, 4)
+    bad = T0 + timedelta(hours=1)
+    real = metrics.run_hour
+
+    def flaky(c, st, hour, graph=None):
+        if hour == bad:
+            raise RuntimeError("boom")
+        return real(c, st, hour, graph)
+
+    monkeypatch.setattr(metrics, "run_hour", flaky)
+    assert len(metrics.run(conn, s, render=False)) == 3
+    for _ in range(metrics.MAX_ATTEMPTS - 1):
+        assert metrics.run(conn, s, render=False) == []
+        assert metrics.pending_hours(conn) in ([bad], [])
+    r = conn.execute("select ok, attempts from runs where job = 'metrics' and key = '2026-10-01T01Z'").fetchone()
+    assert r == {"ok": False, "attempts": metrics.MAX_ATTEMPTS} and metrics.pending_hours(conn) == []
+    # Out of time before the first hour: nothing starts, nothing is marked.
+    monkeypatch.setattr(metrics, "run_hour", real)
+    conn.execute("delete from runs where job = 'metrics'")
+    conn.commit()
+    assert metrics.run(conn, s, render=False, deadline=0.0) == []
+    assert len(metrics.pending_hours(conn)) == 4
+
+
+def _old_rows(conn, s, days_back: int):
+    """Fills, snapshots and account rows from `days_back` days ago to now, one set every 6 hours."""
+    from tape.timeutil import floor_hour, utcnow
+
+    now = floor_hour(utcnow())
+    conn.execute("insert into legs values ('neoclouds', 'Neoclouds', 0)")
+    conn.execute("insert into markets (coin, dex, leg) values ('xyz:CRWV', 'xyz', 'neoclouds')")
+    tid = 0
+    for back in range(0, days_back * 24, 6):
+        hour = now - timedelta(hours=back)
+        conn.execute("insert into sweeps (hour, started_at, finished_at) values (%s, %s, %s)", (hour, hour, hour))
+        conn.execute("insert into snapshots (hour, coin, address, size) values (%s, 'xyz:CRWV', '0xa', 1)", (hour,))
+        conn.execute(
+            "insert into accounts (hour, address, dex, account_value, margin_mode) values (%s, '0xa', 'xyz', 1, 'cross')",
+            (hour,),
+        )
+        for _ in range(3):
+            tid += 1
+            conn.execute(
+                "insert into fills (coin, tid, time, px, sz, buyer, seller) values ('xyz:CRWV', %s, %s, 30, 1, '0xa', '0xb')",
+                (tid, hour - timedelta(minutes=5)),
+            )
+    conn.commit()
+    return now
+
+
+def test_prune_deletes_past_retention_once_a_day(conn, s):
+    from tape import prune, rollup
+    from tape.timeutil import ET
+
+    keep_fills, keep_hourly = int(s.t("retention", "fills_days")), int(s.t("retention", "snapshot_hourly_days"))
+    now = _old_rows(conn, s, keep_hourly + 2)
+    # A day inside the bot rule's window keeps its fills until it is rolled up; older days go at once.
+    window = now.date() - timedelta(days=int(s.t("cohorts", "bot_lookback_days")))
+    out = prune.run(conn, s)
+    assert conn.execute("select min(time) t from fills").fetchone()["t"].date() == window
+    rollup.address_days(conn, s, upto=now.date())
+    out2 = prune.run(conn, s, force=True)
+    assert out2["fills"] > 0 and "needs_compact" not in out2
+    first = conn.execute("select min(time) t from fills").fetchone()["t"]
+    assert now - timedelta(days=keep_fills + 1) <= first
+    # Hourly snapshots past the window go, except each day's daily hour.
+    old = conn.execute(
+        "select hour from snapshots where hour < %s order by hour", (now - timedelta(days=keep_hourly),)
+    ).fetchall()
+    daily_hour = int(s.t("daily", "snapshot_hour_et"))
+    assert all(r["hour"].astimezone(ET).hour == daily_hour for r in old)
+    assert conn.execute("select count(*) n from sweeps where pruned").fetchone()["n"] == out["snapshots"] > 0
+    assert "snapshots" not in out2  # the first pass took them
+    assert (
+        conn.execute("select count(*) n from accounts").fetchone()["n"]
+        == (conn.execute("select count(*) n from snapshots").fetchone()["n"])
+    )
+    assert prune.run(conn, s) is None  # once a day
+    # A pruned hour is never pending for metrics.
+    assert all(
+        h >= now - timedelta(days=keep_hourly) or h.astimezone(ET).hour == daily_hour
+        for h in metrics.pending_hours(conn, limit=10_000)
+    )
+
+
+def test_backlog_waits_for_compact_and_compact_keeps_names(conn, s):
+    from tape import prune, rollup
+
+    now = _old_rows(conn, s, 20)
+    rollup.address_days(conn, s, upto=now.date())
+    before = conn.execute("select count(*) n from fills").fetchone()["n"]
+    out = prune.run(conn, s)
+    assert set(out["needs_compact"]) == {"fills", "snapshots", "accounts"}
+    assert conn.execute("select count(*) n from fills").fetchone()["n"] == before
+    names = {
+        r["indexname"]
+        for r in conn.execute("select indexname from pg_indexes where tablename in ('fills', 'snapshots', 'accounts')")
+    }
+    for t in ("fills", "snapshots", "accounts"):
+        res = prune.compact(conn, s, t)
+        assert res["rows_kept"] > 0
+    after = conn.execute("select count(*) n from fills").fetchone()["n"]
+    assert 0 < after < before
+    assert names == {
+        r["indexname"]
+        for r in conn.execute("select indexname from pg_indexes where tablename in ('fills', 'snapshots', 'accounts')")
+    }
+    assert conn.execute("select count(*) n from pg_tables where tablename like '%%_compact'").fetchone()["n"] == 0
+    # Writes still land, and the day's prune now has nothing held back.
+    conn.execute("insert into fills (coin, tid, time, px, sz) values ('xyz:CRWV', 999999, now(), 30, 1)")
+    conn.commit()
+    assert "needs_compact" not in prune.run(conn, s, force=True)
+
+
+def test_migration_does_not_queue_behind_a_long_job(conn, monkeypatch):
+    """A migration that needs a table lock gives up quickly and retries, so writers never queue behind it."""
+    from tape import db as tdb
+
+    conn.execute("delete from schema_migrations where version = '005_current_state'")
+    conn.commit()
+    holder = connect(DSN)
+    holder.execute("select 1 from snapshots limit 1")  # an open transaction holding a read lock
+    monkeypatch.setattr(tdb.time, "sleep", lambda _s: None)
+    try:
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            tdb.migrate(DSN, wait_s=0)
+    finally:
+        holder.rollback()
+        holder.close()
+        conn.execute("insert into schema_migrations (version) values ('005_current_state') on conflict do nothing")
+        conn.commit()
+    assert tdb.migrate(DSN) == []

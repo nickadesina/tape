@@ -25,12 +25,13 @@ exposure differently from the map, and how deals are received. See "Leverage map
 | Path | What |
 |---|---|
 | `config/universe.yaml` | The legs and their markets, candidates, and the names `tape match` recognizes. Checked against live `meta` on every start. |
-| `config/tape.yaml` | Every threshold: cohorts, coverage, events, the daily hour, rate-limit budget. |
-| `tape/indexer.py` | WebSocket `trades` for every market, the address set, the hourly `clearinghouseState` sweep, gap backfill, discovery and seed snapshots, first-fill history, liquidation confirmation, the alert sender. |
+| `config/tape.yaml` | Every threshold: cohorts, coverage, events, the daily hour, rate-limit budget, retention. |
+| `tape/indexer.py` | WebSocket `trades` for every market, the address set, each address's current state from `clearinghouseState` (re-read when it trades, and in rotation), the hourly snapshot of that state, gap backfill, discovery and seed reads, first-fill history, liquidation confirmation, the alert sender. |
 | `tape/hl.py` | Info client under the published weight limit, with high and low priority. |
 | `tape/compute.py` | Every published number for one hour. Pure. |
 | `tape/cohorts.py`, `tape/events.py` | Cohort rules, bot detection (FIFO median hold) and event rules. Pure. |
-| `tape/metrics.py` | The metrics job: cohorts, series, top positions, events and daily rows. |
+| `tape/metrics.py` | The metrics job: cohorts, series, top positions, events and daily rows; then rollups and retention. |
+| `tape/rollup.py`, `tape/prune.py` | Rollups of raw fills (hourly range per market, fills and holding times per address per day), retention, and table rebuilds that return the space. |
 | `tape/render.py`, `tape/charts.py` | matplotlib charts (default look, Excel palette) and what feeds them. |
 | `tape/daily.py`, `tape/alerts.py`, `tape/telegram.py` | The 16:00 ET job, event alerts, and Telegram. |
 | `tape/match.py` | Maps a post's text to markets, so twitter-checker can attach the Tape chart. |
@@ -51,7 +52,7 @@ export DATABASE_URL=postgresql://tape:tape@localhost/tape
 tape migrate
 tape universe                          # what is live, what is missing, what is unclassified
 tape seed-leaderboard --min-account-value 1000000   # optional: see pre-existing big positions sooner
-tape index                             # long-running; sweeps at the top of every hour, then runs metrics
+tape index                             # long-running; snapshots at the top of every hour, then runs metrics
 tape status                            # sweeps, queues, coverage per market
 tape daily --dry-run                   # render the daily chart without sending it
 tape candles --days 400                # daily closes for the standing series (once; metrics keeps them up)
@@ -78,7 +79,10 @@ these, plus a typecheck and build of the site.
 | `tape match "<post text>"` | JSON of the markets a post is about, with each market's latest chart and permalink. |
 | `tape seed-leaderboard [--min-account-value N]` | Queue leaderboard addresses for a one-time low-priority snapshot. |
 | `tape universe [--all] [--json]` | Resolve the configured complex against live meta. |
-| `tape status` | Health at a glance, including depth collection and account margin. |
+| `tape status` | Health at a glance: sweeps (pairs re-read and known), how stale the oldest readings are, depth, account margin, database size. |
+| `tape rollup [--day YYYY-MM-DD]` | Roll finished UTC days of fills into `address_fill_days` and `fill_hours`. The metrics job does this; the command is for backfilling. |
+| `tape prune` | Delete rows past `retention` in `config/tape.yaml`. The metrics job runs it once a day. |
+| `tape compact [table …]` | Rebuild `fills`, `snapshots`, `accounts` or `depth` with only the rows retention keeps, and swap it in. Returns the space a plain delete leaves behind; needed once after a long backlog. |
 | `tape stress [--day YYYY-MM-DD] [--dry-run]` | The weekly stress test: replay recent drawdowns, run every scenario, store, render, send the card. |
 | `tape stress-replay [--days N]` | Replay recorded drawdowns against recorded liquidations; prints whether the model is validated. |
 | `tape stress-release <date>` | Publish a stress run on the site after the wording review. Refuses while coverage or validation fails. |
@@ -98,10 +102,12 @@ Vercel functions stop after 800 s, so the worker cuts the always-on indexer into
 
 - **`/api/shift`, every 10 minutes:** holds the WebSocket and runs the background loops for 11.5 minutes. Consecutive
   shifts overlap, so the trade feed always has a listener, and fills are keyed on `(coin, tid)`, so the overlap writes
-  nothing twice. A shift starts from the last sweep's positions plus the fills since.
-- **`/api/sweep`, every 15 minutes:** continues the hour's `clearinghouseState` sweep where the last call stopped
-  (progress is committed per 200 pairs), then runs metrics and charts once the hour is done. It takes 75% of the info
-  budget; a shift running alongside drops to the rest.
+  nothing twice. A shift starts from every address's stored current state plus the fills since it was read.
+- **`/api/sweep`, every 15 minutes:** re-reads the pairs that traded since their last reading (progress is committed
+  per 200 pairs and resumes on the next call), writes the hour's snapshot as a copy of current state inside the
+  database, then runs metrics and charts beside a rotation that re-reads everyone else, largest and longest-unread
+  first. It takes 80% of the info budget and the shift the rest. Metrics is followed by the rollups and, once a day,
+  retention.
 - **`/api/daily`, 16:00 ET:** two UTC schedules (20:00 and 21:00) for daylight time; only the one that lands on 16:00
   ET runs.
 - **`/api/stress`, Sunday 16:30 ET:** the weekly stress test, after the 15:00 ET sweep and before Asia opens. Two UTC
@@ -168,8 +174,11 @@ cents a month.
 ## Costs
 
 - **Box:** already running.
-- **Neon:** the paid plan (about $20 a month). Minute depth and hourly account margin outgrow the free 0.5 GB within
-  days.
+- **Neon:** the Launch plan, billed on use: compute time, storage and network transfer out of the database. Raw fills
+  are kept 3 days, hourly snapshots 8 days and depth 35 days (`retention` in `config/tape.yaml`), which holds the
+  database at a few GB. Transfer is what to watch: a query that pulls a table into Python is billed per byte, so the
+  jobs filter, join and aggregate in SQL and fetch results only. `tape status` prints the database size; the Neon
+  console's billing page shows all three.
 - **Vercel:** hobby or the existing team.
 - **R2:** about $0 to $1 a month, optional.
 - **Domain:** $12 a year, later.

@@ -35,6 +35,11 @@ Modelling choices, each one a simplification the replay validation checks:
     bound and "unabsorbed" is what the book could not take.
   - After the exogenous shock the book re-forms around the shocked price and
     does not refill between rounds: cumulative forced flow walks one book.
+  - Listings of the same name (xyz:ANT and io:ANTH; the two SK Hynix
+    markets) are one asset: arbitrage holds them together. Their forced flow
+    is netted in USD and walks their combined book, and they move by the same
+    fraction. Left separate, a liquidated pair trade sells one listing and
+    buys the other up an empty book, and the name "rallies" in its own crash.
 """
 
 from __future__ import annotations
@@ -43,7 +48,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from .depth import scale_profile, walk
+from .depth import combine_usd, scale_profile, walk
 
 CROSS, ISOLATED = "cross", "isolated"
 
@@ -123,6 +128,9 @@ class Result:
     unabsorbed_usd: float
     amplification: float | None
     markets: dict[str, MarketPath]
+    # (address, coin, USD at the price it was closed at) for every position
+    # liquidated. For the replay's bookkeeping; never published.
+    liquidated: list[tuple[str, str, float]] = field(default_factory=list)
 
     @property
     def markets_hit(self) -> int:
@@ -161,14 +169,21 @@ def run(
     shock: Shock,
     max_rounds: int = 10,
     walk_books: bool = True,
+    groups: dict[str, str] | None = None,
 ) -> Result:
     """One scenario. `refs` is each market's mark at the sweep. With
     `walk_books=False` prices stay at the shocked level (the replay: the
-    realized move already contains whatever the liquidations did to price)."""
+    realized move already contains whatever the liquidations did to price).
+    `groups` maps a market to the name it is a listing of; markets sharing a
+    name share one book and one price path."""
     accounts = [
         Account(a.address, a.dex, tuple(p for p in a.positions if p.coin in refs), a.cross_value, a.cross_mm)
         for a in accounts
     ]
+    groups = groups or {}
+    members: dict[str, list[str]] = defaultdict(list)
+    for c in refs:
+        members[groups.get(c, c)].append(c)
     initial = {c: r * (1 + shock.moves.get(c, 0.0)) for c, r in refs.items()}
     prices = dict(initial)
     paths = {c: MarketPath(c, refs[c], initial[c]) for c in refs}
@@ -176,10 +191,18 @@ def run(
     gone_cross: set[int] = set()
     gone_pos: set[tuple[int, int]] = set()
     hit_accounts: set[int] = set()
+    liquidated: list[tuple[str, str, float]] = []
     positions_hit = 0
     rounds = 0
     for _ in range(max_rounds):
         orders: dict[str, float] = defaultdict(float)
+
+        def close(i: int, j: int, a: Account, p: Pos, orders=orders) -> None:
+            gone_pos.add((i, j))
+            hit_accounts.add(i)
+            orders[p.coin] += p.size
+            liquidated.append((a.address, p.coin, abs(p.size) * prices[p.coin]))
+
         for i, a in enumerate(accounts):
             margin_cross = [
                 (j, p) for j, p in enumerate(a.positions) if p.margin_type != ISOLATED and a.cross_value is not None
@@ -187,18 +210,14 @@ def run(
             if margin_cross and i not in gone_cross:
                 if _cross_breached(a, [p for _, p in margin_cross], prices):
                     gone_cross.add(i)
-                    hit_accounts.add(i)
                     for j, p in margin_cross:
-                        gone_pos.add((i, j))
-                        orders[p.coin] += p.size
+                        close(i, j, a, p)
                         positions_hit += 1
             for j, p in enumerate(a.positions):
                 if (i, j) in gone_pos or (p.margin_type != ISOLATED and a.cross_value is not None):
                     continue
                 if p.coin in prices and _breached(p, prices[p.coin]):
-                    gone_pos.add((i, j))
-                    hit_accounts.add(i)
-                    orders[p.coin] += p.size
+                    close(i, j, a, p)
                     positions_hit += 1
         if not orders:
             break
@@ -206,18 +225,27 @@ def run(
         before = dict(prices)
         for c, q in orders.items():
             cum_flow[c] += q
-            if walk_books and c in books:
-                net = cum_flow[c]
+        if walk_books:
+            for g in {groups.get(c, c) for c in orders}:
+                listed = [c for c in members[g] if c in books]
+                if not listed:
+                    continue
+                # Net forced flow across the name's listings, in USD at the shocked price.
+                net = sum(cum_flow[c] * initial[c] for c in members[g])
                 if net > 0:
-                    d, left = walk(books[c].bid, net)
-                    prices[c] = initial[c] * (1 - min(d, 0.999))
+                    d, left = walk(combine_usd([(books[c].bid, initial[c]) for c in listed]), net)
+                    k = 1 - min(d, 0.999)
                 elif net < 0:
-                    d, left = walk(books[c].ask, -net)
-                    prices[c] = initial[c] * (1 + d)
+                    d, left = walk(combine_usd([(books[c].ask, initial[c]) for c in listed]), -net)
+                    k = 1 + d
                 else:
-                    d, left = 0.0, 0.0
-                    prices[c] = initial[c]
-                paths[c].unabsorbed_usd = left * prices[c]
+                    left, k = 0.0, 1.0
+                for c in members[g]:
+                    prices[c] = initial[c] * k
+                    paths[c].unabsorbed_usd = 0.0
+                # What the books could not take, valued at the price reached, on the listing with the most flow.
+                most = max(members[g], key=lambda c: abs(cum_flow[c] * initial[c]))
+                paths[most].unabsorbed_usd = left * k
         for c, path in paths.items():
             q = orders.get(c, 0.0)
             path.prices.append(prices[c])
@@ -227,6 +255,11 @@ def run(
         dd = [paths[c].final / paths[c].ref - 1 for c in shock.shocked if c in paths and paths[c].ref]
         if dd:
             amp = (sum(dd) / len(dd)) / shock.shock
+            # The shocked name ended on the other side of where it started: the
+            # forced flow was net the other way and ran out of book. A ratio of
+            # the two moves says nothing then.
+            if amp < 0:
+                amp = None
     return Result(
         shock=shock,
         rounds=rounds,
@@ -236,6 +269,7 @@ def run(
         unabsorbed_usd=sum(p.unabsorbed_usd for p in paths.values()),
         amplification=amp,
         markets=paths,
+        liquidated=liquidated,
     )
 
 
@@ -273,6 +307,7 @@ def run_range(
     scales: dict[str, tuple[float, float, float]],
     shock: Shock,
     max_rounds: int = 10,
+    groups: dict[str, str] | None = None,
 ) -> tuple[Result, Result, Result]:
     """The scenario on the thick, central and thin book: depth at this hour
     varies, so the result is a range. `scales` maps market to (thick, central,
@@ -280,7 +315,7 @@ def run_range(
     out = []
     for i in range(3):
         b = {c: bk.scaled(scales[c][i]) if c in scales else bk for c, bk in books.items()}
-        out.append(run(accounts, refs, b, shock, max_rounds))
+        out.append(run(accounts, refs, b, shock, max_rounds, groups=groups))
     return out[0], out[1], out[2]
 
 

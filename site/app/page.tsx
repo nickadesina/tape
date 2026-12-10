@@ -42,7 +42,10 @@ export default async function Home() {
         <p>
           Complex whale net <b>{pct(cx.whale_net?.value)}</b> of open interest, 24h <Cls x={cx.whale_net_change?.value} />
           . Coverage {pct(cx.coverage?.value, 1, false)}. As of {utc(hour)}
-          {sweep?.finished_at ? `, sweep of ${sweep.addresses ?? 0} address-dex pairs.` : "."}
+          {sweep?.finished_at
+            ? `, snapshot of ${sweep.known ?? sweep.addresses ?? 0} address-dex pairs` +
+              (sweep.known != null ? ` (${sweep.addresses ?? 0} traded and were read again).` : ".")
+            : "."}
           {mover?.s.whale_net_change?.value != null && (
             <>
               {" "}

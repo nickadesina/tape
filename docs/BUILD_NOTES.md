@@ -115,15 +115,55 @@ open: a function stops after 800 s. What changed, and what it costs in fidelity:
   fails to start, the next one sees the gap and backfills from `userFillsByTime`, which is slow (20 weight per
   address) and bounded by the shift's length, so a long outage leaves a hole in `fills`. Positions are unaffected;
   they come from the sweep.
-- **Running positions restart each shift** from the last sweep plus the fills since it finished. Addresses first
-  seen by an earlier shift in the same hour are not "known" again until the next sweep, so a real-time flip or entry
-  alert for a brand-new address can wait up to an hour; the hourly snapshot events still catch it.
-- **The sweep is resumable.** It is committed in chunks of 200 pairs and continues on the next call, so it is no
-  longer bounded by one function. A sweep that spans two calls is a snapshot taken over up to 20 minutes rather than
-  a few; one that is never finished is closed when the next hour's starts, at whatever coverage it reached.
-- **Two functions share the rate limit.** Each has its own bucket. While a sweep runs, the sweep takes 75% of the
-  budget and the shift the rest. Vercel's outbound IPs are shared with other tenants, so occasional 429s are
-  expected; the client backs off and retries.
+- **Running positions restart each shift** from every pair's stored current state plus the fills since it was read
+  (see "The sweep reads who traded" below).
+- **The sweep is resumable.** It is committed in chunks of 200 pairs and continues on the next call, so it is not
+  bounded by one function.
+- **Two functions share the rate limit.** Each has its own bucket: the sweep function takes 80% of the budget and
+  the shift the rest. Vercel's outbound IPs are shared with other tenants, so occasional 429s are expected; the
+  client backs off and retries.
+
+## The sweep reads who traded (10 December 2026)
+
+The first design read every known address-dex pair every hour. `clearinghouseState` costs 2 weight and the budget is
+1,020 a minute, so an hour holds about 30,000 reads at best, and the sweep function's share of it about 14,000. The
+address set passed that on 8 November. From then every sweep stopped at about 14,200 of what became 170,000 pairs,
+read them in the same order each hour, and was closed unfinished; 78,000 pairs that once held a position went
+unread for more than a week, and coverage fell to about a quarter. Nothing failed loudly: each sweep recorded a
+finish time.
+
+What replaced it rests on one fact: a position's size changes only when its holder trades, and the trade feed names
+both sides of every trade. So:
+
+- `positions` and `account_state` hold the latest reading of every pair, with `as_of`.
+- Each hour the sweep re-reads only pairs with a fill since their last reading (1,300 to 5,800 an hour), largest
+  first, then writes the hourly snapshot as an `insert … select` from current state. If pairs are still due 25
+  minutes in, the snapshot is taken anyway and they are read next.
+- The rest of the budget rotates through everyone else by weighted age: pairs over $1M count four times, pairs with
+  no position a hundredth. That catches what the fact above does not cover: a trade the feed dropped during a gap,
+  a liquidation or ADL the tape did not see, and margin moved by a market outside the universe.
+- A reading replaces the pair's rows whole, so a closed position leaves the snapshot. A failed read keeps the old
+  reading.
+
+Migration 005 seeded current state from each pair's last reading, however old, so the first snapshots after it
+carried stale rows until the rotation had been round once.
+
+The metrics job had also stopped, on 7 December 19:00 UTC. The bot rule scanned seven days of raw fills and then
+fetched each candidate's fills; as fills grew past 50 million rows the hours that recompute cohorts outlived the
+function, and the queue retried the oldest pending hour first, so one hour blocked every later one. Now a finished
+UTC day of fills is rolled up once (`address_fill_days`: fills and a holding-time histogram per address, matched
+first-in first-out within the day and weighted by dollars), the bot rule reads the rollups, an hour that fails three
+times is skipped, and the job stops starting work before the function's limit.
+
+**Retention.** Raw fills are read for three things: the hourly range per market (rolled into `fill_hours`), the bot
+rule (rolled into `address_fill_days`) and the shift's replay of the last hour. They are kept 3 days. Hourly snapshots
+and account rows are kept 8 days and the 15:00 ET hour of every day forever; depth 35 days. A delete does not return
+space to Neon, so `tape compact` rebuilds a table from the rows retention keeps and swaps it in under a short lock.
+
+**Transfer out of the database is billed.** The database was serving 50 to 70 GB a day to the worker, almost all of
+it tables pulled into Python to be filtered there: each shift loaded the last snapshot and every address-dex pair,
+and the writer re-read the pair table to find new pairs. Those are SQL now (`returning (xmax = 0)` reports the new
+pairs; the snapshot diff, `position_since` and the shift's fill replay are joins).
 
 ## Not built, on purpose
 
@@ -218,6 +258,20 @@ since 31 October can be replayed now. An episode is a market falling 8% within 2
 evaluates positions at the realized trough (the lowest fill in the window) and compares with liquidations confirmed
 for the same address and market. Recorded liquidations are a floor (see Liquidations above), so the replay errs
 towards predicting more than was recorded.
+
+That first replay never validated: 0 of 21 episodes within tolerance, most predicting around a hundred times what
+was recorded. It held the starting snapshot still for up to 24 hours, so every position that was reduced or closed
+on the way down counted as liquidated, and it compared across every market the holders were in. Since 10 December
+the replay (`method = 'v2'`) walks the episode hour by hour: each hour's snapshot, the fallen market at that hour's
+lowest trade (`fill_hours`), other markets at their next mark, each position counted once, and the comparison made
+within the fallen market against liquidations by addresses a snapshot showed holding it. Only v2 rows count toward
+the gate, and only episodes inside the 8 days of hourly snapshots can be replayed, so the gate fills as new episodes
+occur. The thresholds are unchanged.
+
+Two listings of one name (xyz:SKHX and xyz:SKHY) used to walk separate books. A liquidated pair trade between them
+sold one and bought the other, the thin one ran out of book, and the 15 November run reported an amplification of
+−2.86. Listings that share a graph node now net their forced flow in dollars, walk their combined book and move by
+the same fraction; amplification is left empty if the shocked name still ends above where it started.
 
 Publication has three gates, as the doc's plan says: complex coverage at 98%, the model validated (3+ recent episodes
 with $250k+ recorded, 75% within 50%), and a person's wording review. The weekly job always sends the card to

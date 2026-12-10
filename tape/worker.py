@@ -6,9 +6,10 @@ the same work is cut into pieces that each finish in time:
   shift   every 10 min, lasting ~11.5: the WebSocket and every background loop.
           Consecutive shifts overlap, so the trade feed always has a listener;
           fills are keyed on (coin, tid), so the overlap writes nothing twice.
-  sweep   every 15 min: continue this hour's clearinghouseState sweep where
-          the last invocation stopped, then run metrics and charts once the
-          hour is finished.
+  sweep   every 15 min: re-read the addresses that traded since their last
+          read and take the hour's snapshot (resumable if one invocation is
+          not enough), run metrics and charts, then spend the rest of the
+          invocation rotating through the addresses that did not trade.
   daily   16:00 ET (two UTC schedules; only the one that lands on 16:00 ET runs).
   stress  Sunday 16:30 ET, after the 15:00 ET sweep and before Asia opens
           (two UTC schedules; only the one that lands on 16:xx ET runs).
@@ -49,6 +50,9 @@ TASKS = {
     "stress-release",
     "graph",
     "candles",
+    "rollup",
+    "prune",
+    "compact",
 }
 
 
@@ -59,16 +63,17 @@ def _budget(s: Settings) -> float:
 
 async def shift(s: Settings) -> dict:
     v = s.t("vercel")
+    started = time.monotonic()
+    await asyncio.to_thread(migrate, s.env.database_url)
     conn = await aconnect(s.env.database_url)
     wconn = await aconnect(s.env.database_url)
     ix = Indexer(s, conn, wconn)
     try:
-        full = _budget(s)
         return await ix.run_shift(
-            seconds=float(v["shift_s"]),
+            # A migration that had to wait comes out of the shift, not on top of it.
+            seconds=max(120.0, float(v["shift_s"]) - (time.monotonic() - started)),
             overlap=float(v["shift_overlap_s"]),
-            budget=full,
-            sweep_budget=full * float(v["sweep_budget_share"]),
+            budget=_budget(s) * (1 - float(v["sweep_budget_share"])),
         )
     finally:
         await ix.info.close()
@@ -78,8 +83,18 @@ async def shift(s: Settings) -> dict:
             await wconn.close()
 
 
+def _metrics(s: Settings, deadline: float) -> list[str] | str:
+    try:
+        with connect(s.env.database_url) as c:
+            return [h.isoformat() for h in metrics.run(c, s, deadline=deadline)]
+    except Exception as e:
+        log.exception("metrics failed")
+        return f"failed: {type(e).__name__}: {e}"
+
+
 async def sweep(s: Settings, started: float | None = None) -> dict:
-    """Advance this hour's sweep; compute metrics when it is finished."""
+    """Advance this hour's sweep; when its snapshot is taken, compute metrics
+    and rotate through the pairs that did not trade, side by side."""
     started = started or time.monotonic()
     v = s.t("vercel")
     await asyncio.to_thread(migrate, s.env.database_url)
@@ -89,25 +104,29 @@ async def sweep(s: Settings, started: float | None = None) -> dict:
     wait = offset - (now - hour).total_seconds()
     if wait > 0:
         await asyncio.sleep(wait)
+    stop = started + float(v["sweep_stop_s"])
     conn = await aconnect(s.env.database_url)
     ix = Indexer(s, conn, conn)
     ix.bucket.set_rate(_budget(s) * float(v["sweep_budget_share"]))
     out: dict = {"hour": hour.isoformat()}
     try:
         await ix.load_universe()
-        done = await ix.sweep_step(hour, deadline=started + float(v["sweep_stop_s"]))
+        done = await ix.sweep_step(hour, deadline=stop)
         out["sweep"] = {True: "finished", False: "stopped for time", None: "locked"}[done]
+        # Metrics run in a thread on their own connection while the rotation
+        # uses the rest of the invocation. Pending hours are computed whether or
+        # not this invocation finished the sweep (a catch-up).
+        jobs = [asyncio.to_thread(_metrics, s, started + float(v["metrics_stop_s"]))]
+        if done:
+            jobs.append(ix.refresh_step(deadline=stop))
+        got = await asyncio.gather(*jobs)
+        out["metrics"] = got[0]
+        if done:
+            out["rotation"] = got[1]
     finally:
         await ix.info.close()
         with contextlib.suppress(Exception):
             await conn.close()
-    left = 800 - (time.monotonic() - started)
-    if left >= float(v["metrics_min_s"]):
-        with connect(s.env.database_url) as c:
-            hours = await asyncio.to_thread(metrics.run, c, s)
-        out["metrics"] = [h.isoformat() for h in hours]
-    else:
-        out["metrics"] = f"deferred ({left:.0f}s left)"
     log.info("sweep job: %s", out)
     return out
 

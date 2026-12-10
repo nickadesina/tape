@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
-from . import standing
-from .cohorts import CohortRules, Position, SideFill, classify_bot, gross_by_address, median_hold_seconds, rank_whales
+from . import prune, rollup, standing
+from .cohorts import CohortRules, Position, classify_bot, gross_by_address, hist_median_floor, rank_whales
 from .compute import COMPLEX, HourInputs, MarketCtx, Row, compute_hour, leg_subject, top_positions
 from .events import Event, EventRules, market_events, position_events
 from .graph import Graph, load_graph_file, write_graph
@@ -23,15 +24,20 @@ from .timeutil import et_day, et_hour, hour_key, utcnow
 log = logging.getLogger("tape.metrics")
 
 CATCH_UP_LIMIT = 72
+MAX_ATTEMPTS = 3
 
 
 def pending_hours(conn, limit: int = CATCH_UP_LIMIT) -> list[datetime]:
+    """Finished sweep hours with no successful run, oldest first. An hour that
+    has failed (or been cut off) MAX_ATTEMPTS times is left out: one bad hour
+    must not hold up every hour behind it. `tape metrics --hour` still runs it."""
     rows = conn.execute(
         """select s.hour from sweeps s
-           left join runs r on r.job = 'metrics' and r.key = to_char(s.hour at time zone 'UTC', 'YYYY-MM-DD"T"HH24"Z"') and r.ok
-           where s.finished_at is not null and r.job is null
+           left join runs r on r.job = 'metrics' and r.key = to_char(s.hour at time zone 'UTC', 'YYYY-MM-DD"T"HH24"Z"')
+           where s.finished_at is not null and not s.pruned
+             and (r.job is null or (r.ok is not true and r.attempts < %s))
            order by s.hour desc limit %s""",
-        (limit,),
+        (MAX_ATTEMPTS, limit),
     ).fetchall()
     return sorted(r["hour"] for r in rows)
 
@@ -101,45 +107,25 @@ def compute_cohorts(
     ctxs: dict[str, MarketCtx],
     rules: CohortRules,
 ) -> None:
-    lookback = timedelta(days=float(s.t("cohorts", "bot_lookback_days")))
-    start = hour - lookback
-    first_ws = conn.execute("select min(time) as t from fills where source = 'ws'").fetchone()["t"]
-    observed_from = max(start, first_ws) if first_ws else hour
-    days = (hour - observed_from).total_seconds() / 86400
-    # Fills per day and hold times are meaningless over a few hours: any active
-    # trader closes inside a short window. Until the tape has watched long
-    # enough, nobody is classed a bot.
-    min_days = float(s.t("cohorts", "bot_min_observed_days"))
-    min_count = rules.bot_fills_per_day * days if days >= min_days else float("inf")
-    cands = (
-        conn.execute(
-            """select addr, count(*) as n from (
-             select buyer as addr from fills where time >= %(s)s and time < %(e)s and buyer is not null
-             union all
-             select seller from fills where time >= %(s)s and time < %(e)s and seller is not null) x
-           group by addr having count(*) > %(m)s""",
-            {"s": observed_from, "e": hour, "m": min_count},
-        ).fetchall()
-        if min_count != float("inf")
-        else []
-    )
+    # Bots come from the daily rollup of fills (tape/rollup.py): the finished
+    # UTC days before this one, up to bot_lookback_days of them. Fills per day
+    # and hold times are meaningless over a few hours (any active trader closes
+    # inside a short window), so until the tape has watched for
+    # bot_min_observed_days, nobody is classed a bot.
+    busy, days = rollup.bot_stats(conn, s, hour.date())
     stats: dict[str, tuple[float, float | None, bool]] = {}
-    for c in cands:
-        a = c["addr"]
-        fl = conn.execute(
-            """select coin, extract(epoch from time) as t, case when buyer = %(a)s then sz else -sz end as d
-               from fills where time >= %(s)s and time < %(e)s and (buyer = %(a)s or seller = %(a)s)""",
-            {"a": a, "s": observed_from, "e": hour},
-        ).fetchall()
-        hold = median_hold_seconds(SideFill(r["coin"], float(r["t"]), float(r["d"])) for r in fl)
-        per_day, bot = classify_bot(c["n"], days, hold, rules)
-        stats[a] = (per_day, hold, bot)
+    if days >= float(s.t("cohorts", "bot_min_observed_days")):
+        for a, (n, hist) in busy.items():
+            hold = hist_median_floor(hist)
+            per_day, bot = classify_bot(n, days, hold, rules)
+            stats[a] = (per_day, hold, bot)
     bots = {a for a, (_, _, b) in stats.items() if b}
     gross = gross_by_address(positions, {c: m.mark for c, m in ctxs.items()})
     whales = rank_whales(gross, bots, rules.whale_count)
     rank = {a: i for i, a in enumerate(whales, start=1)}
     rows = []
-    for a in set(gross) | set(stats):
+    # Whales and busy traders only: nothing reads a row for anyone else.
+    for a in set(whales) | set(stats):
         per_day, hold, bot = stats.get(a, (None, None, False))
         rows.append((day, a, gross.get(a, 0.0), per_day, hold, bot, rank.get(a)))
     with conn.cursor() as cur:
@@ -161,12 +147,13 @@ def compute_cohorts(
             ),
         )
     log.info(
-        "cohorts for %s from %s: %d whales, %d bots, %d addresses",
+        "cohorts for %s from %s: %d whales, %d bots of %d busy addresses over %.0f days",
         day,
         hour_key(hour),
         len(whales),
         len(bots),
-        len(rows),
+        len(stats),
+        days,
     )
 
 
@@ -188,28 +175,36 @@ def snapshot_events(
     if prev_hour is None or hour - prev_hour > timedelta(hours=3):
         return []
     rules = EventRules.from_config(s.t("events"))
-    known = {
+    # Pairs first read after the previous snapshot: their earlier position is
+    # unknown, so a position that "appears" is not an entry.
+    new_pairs = {
         (r["address"], r["dex"])
-        for r in conn.execute("select address, dex from address_dexes where first_swept_hour <= %s", (prev_hour,))
+        for r in conn.execute("select address, dex from address_dexes where first_swept_hour > %s", (prev_hour,))
     }
     dex_of = {c: c.split(":")[0] for c in ctxs}
-    prev = {
-        (r["address"], r["coin"]): r["size"]
-        for r in conn.execute("select address, coin, size from snapshots where hour = %s", (prev_hour,))
-    }
-    cur = {(p.address, p.coin): p.size for p in positions}
+    # Only the positions that changed come back; the database compares the two hours.
+    changed = conn.execute(
+        """select coalesce(c.address, p.address) as address, coalesce(c.coin, p.coin) as coin,
+                  coalesce(p.size, 0) as prev, coalesce(c.size, 0) as cur
+           from (select address, coin, size from snapshots where hour = %s) c
+           full join (select address, coin, size from snapshots where hour = %s) p
+             on p.address = c.address and p.coin = c.coin
+           where coalesce(c.size, 0) <> coalesce(p.size, 0)""",
+        (hour, prev_hour),
+    ).fetchall()
     out: list[Event] = []
     day = et_day(hour).isoformat()
-    for a, c in set(prev) | set(cur):
-        if c not in ctxs or (a, dex_of[c]) not in known:
+    for r in changed:
+        a, c = r["address"], r["coin"]
+        if c not in ctxs or (a, dex_of[c]) in new_pairs:
             continue
         out += position_events(
             time=hour,
             et_day=day,
             coin=c,
             address=a,
-            prev_size=prev.get((a, c), 0.0),
-            new_size=cur.get((a, c), 0.0),
+            prev_size=r["prev"],
+            new_size=r["cur"],
             mark=ctxs[c].mark,
             is_whale=a in whales,
             rules=rules,
@@ -231,22 +226,23 @@ def insert_events(conn, evs: list[Event]) -> int:
     return n
 
 
-def update_position_since(conn, hour: datetime, positions: list[Position]) -> dict[tuple[str, str], datetime]:
-    old = {
-        (r["address"], r["coin"]): (r["sign"], r["since_hour"])
-        for r in conn.execute("select address, coin, sign, since_hour from position_since")
-    }
-    new: dict[tuple[str, str], tuple[int, datetime]] = {}
-    for p in positions:
-        sign = 1 if p.size > 0 else -1
-        o = old.get((p.address, p.coin))
-        new[(p.address, p.coin)] = (sign, o[1] if o and o[0] == sign and o[1] <= hour else hour)
+def update_position_since(conn, hour: datetime) -> None:
+    """When each current same-sign position started, kept in the database: a
+    row survives while the position keeps its sign, and a new or flipped
+    position starts at `hour`."""
     with conn.cursor() as cur:
-        cur.execute("delete from position_since")
-        with cur.copy("copy position_since (address, coin, sign, since_hour) from stdin") as cp:
-            for (a, c), (sg, since) in new.items():
-                cp.write_row((a, c, sg, since))
-    return {k: v[1] for k, v in new.items()}
+        cur.execute(
+            """delete from position_since ps where not exists (
+                 select 1 from snapshots sn where sn.hour = %s and sn.address = ps.address and sn.coin = ps.coin
+                   and sign(sn.size) = ps.sign and ps.since_hour <= %s)""",
+            (hour, hour),
+        )
+        cur.execute(
+            """insert into position_since (address, coin, sign, since_hour)
+               select address, coin, sign(size)::smallint, %s from snapshots where hour = %s
+               on conflict (address, coin) do nothing""",
+            (hour, hour),
+        )
 
 
 def publish_definitions(conn, s: Settings) -> None:
@@ -276,7 +272,10 @@ def run_hour(conn, s: Settings, hour: datetime, graph: Graph | None = None) -> l
     ctxs = load_ctxs(conn, hour)
     positions = load_positions(conn, hour, set(ctxs))
     day = ensure_cohorts(conn, s, hour, positions, ctxs)
-    ad = conn.execute("select address, is_bot, whale_rank from address_days where day = %s", (day,)).fetchall()
+    ad = conn.execute(
+        "select address, is_bot, whale_rank from address_days where day = %s and (is_bot or whale_rank is not null)",
+        (day,),
+    ).fetchall()
     whales = {r["address"] for r in ad if r["whale_rank"] is not None}
     bots = {r["address"] for r in ad if r["is_bot"]}
     held = {p.address for p in positions}
@@ -319,7 +318,7 @@ def run_hour(conn, s: Settings, hour: datetime, graph: Graph | None = None) -> l
             for r in rows:
                 cp.write_row((r.subject, r.metric, hour, r.value, r.coverage))
 
-    since = update_position_since(conn, hour, positions)
+    update_position_since(conn, hour)
     tops = top_positions(inp, n=int(s.t("cohorts", "whale_count")))
     with conn.cursor() as cur:
         cur.execute("delete from top_positions where hour = %s or hour < %s", (hour, hour - timedelta(days=2)))
@@ -337,9 +336,14 @@ def run_hour(conn, s: Settings, hour: datetime, graph: Graph | None = None) -> l
                         t.notional,
                         t.cohort,
                         t.fresh,
-                        since.get((t.address, t.coin)),
+                        None,
                     )
                 )
+        cur.execute(
+            """update top_positions t set since_hour = ps.since_hour from position_since ps
+               where t.hour = %s and ps.address = t.address and ps.coin = t.coin""",
+            (hour,),
+        )
 
     if is_warm(conn, s, hour):
         evs = snapshot_events(conn, s, hour, positions, ctxs, whales)
@@ -392,15 +396,26 @@ def write_daily(conn, s: Settings, hour: datetime, rows: list[Row]) -> None:
 METRICS_LOCK = 0x7A9E_0001  # advisory lock id: one metrics job at a time (timer and post-sweep can overlap)
 
 
-def run(conn, s: Settings, hours: list[datetime] | None = None, render: bool = True) -> list[datetime]:
+def run(
+    conn,
+    s: Settings,
+    hours: list[datetime] | None = None,
+    render: bool = True,
+    deadline: float | None = None,
+) -> list[datetime]:
+    """Compute `hours` (default: every pending hour), then the housekeeping
+    that rides along: rollups and retention. `deadline` is a time.monotonic()
+    value after which no new piece of work starts (a Vercel function must
+    return before it is cut off)."""
     got = conn.execute("select pg_try_advisory_lock(%s) as ok", (METRICS_LOCK,)).fetchone()["ok"]
     conn.commit()
     if not got:
         log.info("another metrics job is running; exiting")
         return []
     try:
-        return _run(conn, s, hours, render)
+        return _run(conn, s, hours, render, deadline)
     finally:
+        conn.rollback()
         conn.execute("select pg_advisory_unlock(%s)", (METRICS_LOCK,))
         conn.commit()
 
@@ -419,17 +434,40 @@ def load_and_write_graph(conn, s: Settings) -> Graph | None:
         return None
 
 
-def _run(conn, s: Settings, hours: list[datetime] | None, render: bool) -> list[datetime]:
+def _late(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() > deadline
+
+
+def _housekeeping(conn, name: str, fn) -> None:
+    try:
+        fn()
+    except Exception:
+        conn.rollback()
+        log.exception("%s failed; the metrics go on without it", name)
+
+
+def _run(
+    conn, s: Settings, hours: list[datetime] | None, render: bool, deadline: float | None = None
+) -> list[datetime]:
     publish_definitions(conn, s)
     conn.commit()
     graph = load_and_write_graph(conn, s)
-    hours = hours if hours is not None else pending_hours(conn)
+    explicit = hours is not None
+    hours = hours if explicit else pending_hours(conn)
+    # The bot rule reads the daily rollup of the days before the hours computed here.
+    upto = max(hours).date() if hours else utcnow().date()
+    _housekeeping(conn, "fill_hours rollup", lambda: rollup.fill_hours(conn))
+    _housekeeping(conn, "address_fill_days rollup", lambda: rollup.address_days(conn, s, upto, deadline))
     done: list[datetime] = []
     for h in hours:
+        if _late(deadline):
+            log.warning("metrics: out of time with %d hours still pending", len(hours) - len(done))
+            break
         key = hour_key(h)
         conn.execute(
-            """insert into runs (job, key, started_at) values ('metrics', %s, now())
-               on conflict (job, key) do update set started_at = now(), finished_at = null, ok = null""",
+            """insert into runs (job, key, started_at, attempts) values ('metrics', %s, now(), 1)
+               on conflict (job, key) do update set started_at = now(), finished_at = null, ok = null,
+                 attempts = runs.attempts + 1""",
             (key,),
         )
         conn.commit()
@@ -451,7 +489,7 @@ def _run(conn, s: Settings, hours: list[datetime] | None, render: bool) -> list[
             )
             conn.commit()
             log.exception("metrics for %s failed", key)
-    if render and done:
+    if render and done and not _late(deadline):
         from .charts import render_hour
 
         try:
@@ -460,6 +498,8 @@ def _run(conn, s: Settings, hours: list[datetime] | None, render: bool) -> list[
         except Exception:
             conn.rollback()
             log.exception("render for %s failed", hour_key(done[-1]))
+    if not explicit and not _late(deadline):
+        _housekeeping(conn, "prune", lambda: prune.run(conn, s, deadline))
     return done
 
 

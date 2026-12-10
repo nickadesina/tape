@@ -10,7 +10,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from tape import standing, stressjob
+from tape import standing, stress, stressjob
 from tape.db import aconnect, connect, migrate
 from tape.graph import load_graph_file
 from tape.indexer import Indexer
@@ -127,34 +127,113 @@ def test_no_run_without_the_sweep(s, conn):
     assert out == {"ran": False, "reason": "no sweep"}
 
 
-def test_replay_compares_predicted_with_recorded_liquidations(s, conn):
-    start = floor_hour(utcnow()) - timedelta(hours=30)
-    seed(conn, hour=start)
-    # ANT falls 15% over six hours; CRWV and MU are flat.
-    for h in range(1, 8):
+def _fall(conn, start, hours=7):
+    """ANT falls 15% over six hours; CRWV and MU are flat."""
+    for h in range(1, hours + 1):
         for coin, (_, mark) in MARKETS.items():
             m = mark * (1 - 0.15 * min(h, 6) / 6) if coin == "xyz:ANT" else mark
             conn.execute(
                 "insert into market_hours (coin, hour, oi, mark) values (%s, %s, 1000, %s)",
                 (coin, start + timedelta(hours=h), m),
             )
-    # At 85 the isolated longs with liq 89..85 go (5 x 30 units); the tape recorded them.
-    for i in range(5):
+
+
+def test_replay_compares_predicted_with_recorded_liquidations(s, conn):
+    start = floor_hour(utcnow()) - timedelta(hours=30)
+    seed(conn, hour=start)
+    _fall(conn, start)
+    # The lowest trade of each hour, not the mark, is what liquidates: hour 2 trades down to 88.
+    conn.execute(
+        "insert into fill_hours (coin, hour, low, high, fills, volume_usd) values ('xyz:ANT', %s, 88, 96, 10, 1000)",
+        (start + timedelta(hours=2),),
+    )
+    # A second snapshot three hours in. By then 0xiso0 and 0xiso1 (liq 89, 88) are gone, liquidated;
+    # 0xiso4 (liq 85) closed on its own, and 0xnew opened with a liquidation price of 86.
+    later = start + timedelta(hours=3)
+    conn.execute("insert into sweeps (hour, started_at, finished_at) values (%s, %s, %s)", (later, later, later))
+    for i in (2, 3, 5, 6, 7, 8, 9):
+        conn.execute(
+            """insert into snapshots (hour, coin, address, size, liq_px, margin_type, position_value)
+               values (%s, 'xyz:ANT', %s, 30, %s, 'isolated', 2775)""",
+            (later, f"0xiso{i}", 89 - i),
+        )
+    conn.execute(
+        """insert into snapshots (hour, coin, address, size, liq_px, margin_type, position_value)
+           values (%s, 'xyz:ANT', '0xnew', 10, 86, 'isolated', 925)""",
+        (later,),
+    )
+    # Recorded: the two early ones, 0xiso2 and 0xiso3 and 0xnew later, and one address no snapshot ever held.
+    for tid, (a, h, sz, px) in enumerate(
+        [
+            ("0xiso0", 2, 30, 89),
+            ("0xiso1", 2, 30, 88),
+            ("0xiso2", 4, 30, 87),
+            ("0xiso3", 5, 30, 86),
+            ("0xnew", 5, 10, 86),
+            ("0xfast", 5, 500, 86),
+        ]
+    ):
         conn.execute(
             """insert into liquidations (coin, tid, address, time, sz, px, notional)
-               values ('xyz:ANT', %s, %s, %s, 30, 86, 2580)""",
-            (i, f"0xiso{i}", start + timedelta(hours=3)),
+               values ('xyz:ANT', %s, %s, %s, %s, %s, %s)""",
+            (tid, a, start + timedelta(hours=h, minutes=30), sz, px, sz * px),
         )
     conn.commit()
     rows = stressjob.replay(conn, s)
     assert len(rows) == 1
     r = rows[0]
     assert r["coin"] == "xyz:ANT" and r["move"] == pytest.approx(-0.15)
-    assert r["recorded_usd"] == pytest.approx(5 * 2580)
-    # Predicted at the trough price: 5 x 30 x 85 = 12,750 against 12,900 recorded.
-    assert r["predicted_usd"] == pytest.approx(5 * 30 * 85) and r["within"]
+    assert r["recorded_usd"] == pytest.approx(30 * (89 + 88 + 87 + 86) + 10 * 86)
+    assert r["detail"]["recorded_all_usd"] == pytest.approx(r["recorded_usd"] + 500 * 86)
+    # Predicted: iso0 and iso1 at hour 2's low of 88; iso2, iso3 and 0xnew from the second
+    # snapshot once the mark reaches 85. 0xiso4 had closed, so the model leaves it out.
+    assert r["detail"]["accounts_hit"] == 5 and r["detail"]["snapshots_used"] == 2
+    assert r["predicted_usd"] == pytest.approx(2 * 30 * 88 + 70 * 85)
+    assert r["within"]
+    method = conn.execute("select method from stress_replays").fetchone()["method"]
+    assert method == "v2"
     gate = stressjob.validation(conn, s)
     assert gate["episodes"] == 0 and not gate["model_validated"]  # under min_recorded_usd
+
+
+def test_replays_by_the_first_method_do_not_count(s, conn):
+    start = floor_hour(utcnow()) - timedelta(days=3)
+    for i, method in enumerate(["v1", "v1", "v1", "v2"]):
+        conn.execute(
+            """insert into stress_replays (start_hour, end_hour, coin, move, predicted_usd, recorded_usd, ratio,
+                 within, method) values (%s, %s, 'xyz:ANT', -0.1, 1e6, 1e6, 1, true, %s)""",
+            (start + timedelta(hours=i), start + timedelta(hours=i), method),
+        )
+    conn.commit()
+    gate = stressjob.validation(conn, s)
+    assert gate["episodes"] == 1 and not gate["model_validated"]
+
+
+def test_two_listings_of_one_name_share_a_book(s, conn):
+    refs = {"xyz:A1": 100.0, "xyz:A2": 50.0, "xyz:B": 10.0}
+    side = [(0.01 * i, 10.0 * i) for i in range(1, 30)]
+    books = {c: stress.Book(side, side) for c in refs}
+    # A pair trade across the two listings: long one, short the other, same USD.
+    acct = stress.Account(
+        "0xpair",
+        "xyz",
+        (
+            stress.Pos("xyz:A1", 50, 100.0, "cross", None, None, 0.05),
+            stress.Pos("xyz:A2", -100, 50.0, "cross", None, None, 0.05),
+            stress.Pos("xyz:B", 2000, 10.0, "cross", None, None, 0.05),
+        ),
+        cross_value=1500.0,
+        cross_mm=1000.0,
+    )
+    shock = stress.node_shock("b", "B -20%", ["xyz:B"], -0.2)
+    apart = stress.run([acct], refs, books, shock)
+    together = stress.run([acct], refs, books, shock, groups={"xyz:A1": "a", "xyz:A2": "a"})
+    assert apart.accounts_hit == together.accounts_hit == 1
+    # Apart, the sale pushes one listing down and the buy pushes the other up.
+    assert apart.markets["xyz:A1"].final < 100 and apart.markets["xyz:A2"].final > 50
+    # Together the two legs net to nothing and neither listing moves.
+    assert together.markets["xyz:A1"].final == pytest.approx(100)
+    assert together.markets["xyz:A2"].final == pytest.approx(50)
 
 
 def test_standing_series_run_on_the_utc_close(s, conn):

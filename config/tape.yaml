@@ -48,7 +48,19 @@ indexer:
   info_weight_per_minute: 1200   # Hyperliquid's published per-IP limit
   budget_fraction: 0.85          # leave headroom for anything else on the box
   low_priority_reserve: 0.30     # history/seed work only runs above this fraction of the bucket
-  inactive_days: 14              # no position and no fill for this long: drop from the sweep set
+  # The hourly sweep re-reads only pairs that traded since their last read;
+  # the snapshot is taken by this minute even if some are still due.
+  sweep_finish_min: 25
+  # The rotation re-reads everyone else with the budget left, most overdue
+  # first. Age is weighted: holders of refresh_large_usd or more age
+  # refresh_large_weight times as fast as other holders, flat pairs
+  # refresh_flat_weight times as fast. Nothing is re-read sooner than
+  # refresh_min_age_min after its last read.
+  refresh_min_age_min: 30
+  refresh_large_usd: 1000000
+  refresh_large_weight: 4
+  refresh_flat_weight: 0.01
+  replay_fills_min: 75           # a starting process moves positions on by the fills of this long
   backfill_gap_s: 60             # WebSocket gaps longer than this are backfilled from userFillsByTime
   sweep_offset_s: 20             # start each hourly sweep this long after the hour
   liq_px_band: 0.01              # a reducing fill within 1% of the snapshot liquidation price is a liquidation candidate
@@ -59,13 +71,22 @@ vercel:
   # one always holds the WebSocket. Background loops stop overlap_s early.
   shift_s: 690
   shift_overlap_s: 90
-  # The sweep function gets this share of the info budget; a shift running
-  # alongside it drops to the rest.
-  sweep_budget_share: 0.75
-  # A sweep invocation stops sweeping this many seconds after it starts, to
-  # leave time for metrics and charts inside maxDuration (800 s).
-  sweep_stop_s: 540
-  metrics_min_s: 200   # run metrics in the same invocation only with this much time left
+  # The sweep function reads almost continuously and gets this share of the
+  # info budget; the shifts (discovery, liquidation checks, history) get the rest.
+  sweep_budget_share: 0.8
+  # A sweep invocation stops reading this many seconds after it starts, and
+  # the metrics job beside it starts no new work after metrics_stop_s, so both
+  # end inside maxDuration (800 s).
+  sweep_stop_s: 690
+  metrics_stop_s: 720
+
+retention:
+  # Raw rows are kept only while something reads them (tape/prune.py). Series,
+  # daily rows, events and the rollups are kept forever.
+  fills_days: 3                  # the daily rollup carries fill counts, holding times and hourly ranges
+  snapshot_hourly_days: 8        # every hour for this long (the stress replay reads them); then one a day
+  depth_days: 35                 # minute depth and hourly books; the stress test reads 28 days
+  rollup_days: 60                # address_fill_days
 
 render:
   width_px: 1200

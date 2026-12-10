@@ -92,6 +92,24 @@ class SideFill:
     delta: float
 
 
+def _fifo(q: deque[list[float]], time_s: float, delta: float):
+    """Apply one signed fill to a market's open lots, FIFO. Yields (seconds
+    held, size) for every part of it that closes a lot; what is left opens one."""
+    remaining = delta
+    while remaining and q and (q[0][1] > 0) != (remaining > 0):
+        lot = q[0]
+        take = min(abs(lot[1]), abs(remaining))
+        yield time_s - lot[0], take
+        lot[1] += take if lot[1] < 0 else -take
+        remaining += take if remaining < 0 else -take
+        if abs(lot[1]) < 1e-12:
+            q.popleft()
+        if abs(remaining) < 1e-12:
+            remaining = 0.0
+    if remaining:
+        q.append([time_s, remaining])
+
+
 def median_hold_seconds(fills: Iterable[SideFill]) -> float | None:
     """Size-weighted median holding time, matching closes to opens FIFO per coin.
 
@@ -102,20 +120,7 @@ def median_hold_seconds(fills: Iterable[SideFill]) -> float | None:
     lots: dict[str, deque[list[float]]] = defaultdict(deque)  # coin -> [time, signed size]
     holds: list[tuple[float, float]] = []  # (seconds, size)
     for f in sorted(fills, key=lambda x: x.time_s):
-        q = lots[f.coin]
-        remaining = f.delta
-        while remaining and q and (q[0][1] > 0) != (remaining > 0):
-            lot = q[0]
-            take = min(abs(lot[1]), abs(remaining))
-            holds.append((f.time_s - lot[0], take))
-            lot[1] += take if lot[1] < 0 else -take
-            remaining += take if remaining < 0 else -take
-            if abs(lot[1]) < 1e-12:
-                q.popleft()
-            if abs(remaining) < 1e-12:
-                remaining = 0.0
-        if remaining:
-            q.append([f.time_s, remaining])
+        holds.extend(_fifo(lots[f.coin], f.time_s, f.delta))
     if not holds:
         return None
     holds.sort()
@@ -126,6 +131,54 @@ def median_hold_seconds(fills: Iterable[SideFill]) -> float | None:
         if acc >= total / 2:
             return secs
     return holds[-1][0]
+
+
+# Holding-time buckets, in seconds: bucket i holds round trips of at most
+# HOLD_EDGES[i] (and more than the edge before); the last bucket is anything longer.
+HOLD_EDGES = (1, 2, 5, 10, 30, 60, 120, 300, 600, 1200, 3600, 4 * 3600, 24 * 3600)
+
+
+class HoldBook:
+    """One address's day of fills as they stream past in time order: a count
+    and a histogram of round trips by holding time, weighted by USD notional.
+    The same FIFO matching as `median_hold_seconds`, without keeping the fills."""
+
+    __slots__ = ("fills", "hist", "lots")
+
+    def __init__(self) -> None:
+        self.fills = 0
+        self.hist = [0.0] * (len(HOLD_EDGES) + 1)
+        self.lots: dict[str, deque[list[float]]] = {}
+
+    def add(self, coin: str, time_s: float, delta: float, px: float) -> None:
+        self.fills += 1
+        q = self.lots.get(coin)
+        if q is None:
+            q = self.lots[coin] = deque()
+        for secs, size in _fifo(q, time_s, delta):
+            self.hist[_bucket(secs)] += size * px
+
+
+def _bucket(secs: float) -> int:
+    for i, edge in enumerate(HOLD_EDGES):
+        if secs <= edge:
+            return i
+    return len(HOLD_EDGES)
+
+
+def hist_median_floor(hist: list[float]) -> float | None:
+    """The lower edge of the bucket the weighted median hold falls in: the
+    median is above it and at most the bucket's upper edge. None for an empty
+    histogram. A bot threshold that is one of HOLD_EDGES is tested exactly."""
+    total = sum(hist)
+    if total <= 0:
+        return None
+    acc = 0.0
+    for i, w in enumerate(hist):
+        acc += w
+        if acc >= total / 2:
+            return 0.0 if i == 0 else float(HOLD_EDGES[i - 1])
+    return float(HOLD_EDGES[-1])
 
 
 def classify_bot(n_fills: int, days: float, hold_s: float | None, rules: CohortRules) -> tuple[float, bool]:

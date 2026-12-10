@@ -47,12 +47,16 @@ export default async function Method() {
       <h2>Where positions come from</h2>
       <p>
         The indexer subscribes to the public <code>trades</code> WebSocket channel for every market in the universe.
-        Every fill names both counterparties, which is how addresses are discovered. Each discovered address is then
-        snapshotted once an hour with <code>clearinghouseState</code> for each dex it trades on, which returns its exact
-        open positions. Positions are never reconstructed from fills; fills only move a running position between
-        snapshots so alerts can fire in real time, and the next snapshot replaces it. Addresses with no position and no
-        fill for 14 days leave the snapshot set and return the moment they trade. Large accounts from the public
-        Hyperliquid leaderboard are snapshotted once at start so that positions opened before the tape started are seen.
+        Every fill names both counterparties, which is how addresses are discovered. Each discovered address is read
+        with <code>clearinghouseState</code> for each dex it trades on, which returns its exact open positions, and the
+        tape keeps that reading as the address&apos;s current state. A position changes size only when its holder
+        trades, and the tape sees every trade, so each hour it reads again every address that traded since its last
+        reading and carries the rest forward unchanged; the hourly snapshot is that current state at the hour. Positions
+        are never reconstructed from fills; fills only say whose reading is out of date, and move a running position so
+        alerts can fire in real time until the next reading replaces it. A trade the tape missed, a liquidation it did
+        not see, or a market it does not track moving an account&apos;s margin would leave a reading stale, so the
+        request budget left over each hour re-reads everyone else in turn, largest and longest-unread first. Large accounts from the public Hyperliquid leaderboard are read once at start
+        so that positions opened before the tape started are seen.
       </p>
 
       <h2>Universe</h2>
@@ -87,7 +91,8 @@ export default async function Method() {
         <li>
           Bots: over {c.bot_fills_per_day ?? "?"} fills a day (over the last {c.bot_lookback_days ?? "?"} days) and a
           median hold under {c.bot_median_hold_s ? c.bot_median_hold_s / 60 : "?"} minutes, matching closes to opens
-          first-in first-out. Shown separately; market makers are not positioning.
+          first-in first-out within each UTC day and weighting each round trip by its dollar size. Shown separately;
+          market makers are not positioning.
         </li>
       </ul>
 
@@ -172,12 +177,15 @@ export default async function Method() {
         <li>Mark accounts below maintenance as liquidated and turn their positions into forced market orders.</li>
         <li>
           Walk each market&apos;s book with the forced flow to get the new price. The book re-forms around the shocked
-          price and does not refill between rounds.
+          price and does not refill between rounds. Two listings of the same name are one book: their forced flow is
+          netted in dollars and both move by the same fraction, so a liquidated pair trade between them does not push
+          one listing up and the other down.
         </li>
         <li>Repeat until no new account breaches, or {st.max_rounds ?? 10} rounds.</li>
         <li>
           Report forced notional by market and round, the price path, the number of accounts hit (never which), and the
-          amplification: the shocked name&apos;s final drawdown over the initial shock.
+          amplification: the shocked name&apos;s final drawdown over the initial shock (not given when forced buying
+          leaves the name above where it started).
         </li>
       </ol>
       <p>
@@ -189,9 +197,10 @@ export default async function Method() {
       </p>
       <p>
         <b>Validation.</b> The model is only worth publishing once it reproduces what happened. Every drawdown of{" "}
-        {p(v.min_move)} or more within {v.window_h ?? 24} hours of a snapshot is replayed: take that snapshot, apply the
-        realized move, and compare the forced selling the model predicts with the liquidations the tape confirmed for
-        the same positions. A run is published only when at least {v.min_episodes ?? 3} recent episodes with{" "}
+        {p(v.min_move)} or more within {v.window_h ?? 24} hours is replayed hour by hour: take each hour&apos;s snapshot,
+        move the market that fell to its lowest trade of that hour and the others to their next mark, and count each
+        position the model liquidates once. The total in the market that fell is compared with the liquidations the
+        tape confirmed there over the same hours for addresses a snapshot showed holding it. A run is published only when at least {v.min_episodes ?? 3} recent episodes with{" "}
         {usd(v.min_recorded_usd)} or more of recorded liquidations exist and {p(v.pass_share)} of them land within{" "}
         {p(v.tolerance)}; when complex coverage is at the bar; and after a person has reviewed the wording.
       </p>

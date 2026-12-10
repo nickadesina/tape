@@ -92,6 +92,23 @@ def walk(prof: list[tuple[float, float]], qty: float) -> tuple[float, float]:
     return prof[-1][0], qty - prof[-1][1]
 
 
+def combine_usd(parts: Sequence[tuple[list[tuple[float, float]], float]]) -> list[tuple[float, float]]:
+    """Several markets' profiles as one, in USD: `parts` is (profile, price)
+    per market; the result is cumulative USD resting within each distance
+    across all of them. Listings of the same name are walked as one book."""
+    dists = sorted({d for prof, _ in parts for d, _ in prof})
+    at = [0] * len(parts)
+    cum = [0.0] * len(parts)
+    out = []
+    for d in dists:
+        for k, (prof, px) in enumerate(parts):
+            while at[k] < len(prof) and prof[at[k]][0] <= d:
+                cum[k] = prof[at[k]][1] * px
+                at[k] += 1
+        out.append((d, sum(cum)))
+    return out
+
+
 def scale_profile(prof: list[tuple[float, float]], k: float) -> list[tuple[float, float]]:
     return [(d, c * k) for d, c in prof]
 

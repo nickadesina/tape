@@ -174,16 +174,32 @@ def cmd_status(a) -> None:
         for r in q("select * from sweeps order by hour desc limit 5"):
             dur = (r["finished_at"] - r["started_at"]).total_seconds() if r["finished_at"] else None
             print(
-                f"  {r['hour']:%Y-%m-%d %H:%M}Z  {r['addresses'] or 0:>6} swept  {r['positions'] or 0:>6} positions  "
-                f"{r['errors'] or 0} errors  {f'{dur:.0f}s' if dur else 'running'}"
+                f"  {r['hour']:%Y-%m-%d %H:%M}Z  {r['addresses'] or 0:>6} re-read  {r['positions'] or 0:>6} positions  "
+                f"{r['known'] or 0:>6} pairs known  {r['errors'] or 0} errors  {f'{dur:.0f}s' if dur else 'running'}"
             )
-        c = q("""select (select count(*) from addresses) a, (select count(*) from address_dexes where seed_pending) seeds,
-                 (select count(*) from addresses where history_checked_at is null) hist,
-                 (select count(*) from fills) fills, (select max(time) from fills) last_fill,
-                 (select count(*) from events) events""")[0]
+        a = q("""select count(*) filter (where swept_at is not null) known,
+                   count(*) filter (where notional > 0) holders,
+                   count(*) filter (where swept_at is null or last_fill > swept_at) due,
+                   count(*) filter (where seed_pending) seeds,
+                   max(extract(epoch from now() - swept_at)) filter (where notional > 0) / 3600 oldest_holder_h,
+                   percentile_cont(0.5) within group (order by extract(epoch from now() - swept_at))
+                     filter (where notional > 0) / 3600 median_holder_h
+                 from address_dexes""")[0]
+        age = lambda x: "n/a" if x is None else f"{float(x):.1f}h"  # noqa: E731
         print(
-            f"addresses {c['a']}  seed queue {c['seeds']}  history queue {c['hist']}  fills {c['fills']}  "
-            f"last fill {c['last_fill']}  events {c['events']}"
+            f"pairs: {a['known']} known, {a['holders']} hold a position, {a['due']} due a re-read (traded since their "
+            f"last read)  ·  holders last read: median {age(a['median_holder_h'])} ago, oldest {age(a['oldest_holder_h'])}"
+        )
+        # reltuples, not count(*): fills is the one large table.
+        c = q("""select (select count(*) from addresses) a,
+                 (select count(*) from addresses where history_checked_at is null) hist,
+                 (select reltuples::bigint from pg_class where relname = 'fills') fills,
+                 (select max(time) from fills) last_fill,
+                 (select count(*) from events) events,
+                 pg_size_pretty(pg_database_size(current_database())) size""")[0]
+        print(
+            f"addresses {c['a']}  seed queue {a['seeds']}  history queue {c['hist']}  fills ~{c['fills']}  "
+            f"last fill {c['last_fill']}  events {c['events']}  database {c['size']}"
         )
         d = q("""select (select max(time) from depth) last_depth,
                    (select count(distinct coin) from depth where time > now() - interval '10 minutes') depth_markets,
@@ -205,6 +221,44 @@ def cmd_status(a) -> None:
                 print(f"  {r['subject']:22s} {r['value'] * 100:6.1f}%{flag}")
         for r in q("select job, key, ok, note from runs order by started_at desc limit 6"):
             print(f"  run {r['job']:8s} {r['key']}  {'ok' if r['ok'] else r['ok']}  {(r['note'] or '')[:80]}")
+
+
+def cmd_rollup(a) -> None:
+    from datetime import date
+
+    from . import rollup
+    from .db import connect
+    from .timeutil import utcnow
+
+    s = _settings()
+    with connect(s.env.database_url) as conn:
+        print(f"fill_hours: {rollup.fill_hours(conn)} rows")
+        if a.day:
+            for d in a.day:
+                n, kept = rollup.roll_day(conn, date.fromisoformat(d))
+                print(f"{d}: {n} fills, {kept} addresses stored")
+        else:
+            days = rollup.address_days(conn, s, utcnow().date())
+            print("address_fill_days:", ", ".join(str(d) for d in days) or "nothing to roll")
+
+
+def cmd_prune(a) -> None:
+    from . import prune
+    from .db import connect
+
+    s = _settings()
+    with connect(s.env.database_url) as conn:
+        print(json.dumps(prune.run(conn, s, force=True), indent=2, default=str))
+
+
+def cmd_compact(a) -> None:
+    from . import prune
+    from .db import connect
+
+    s = _settings()
+    with connect(s.env.database_url) as conn:
+        for t in a.table or prune.COMPACTABLE:
+            print(json.dumps(prune.compact(conn, s, t), default=str))
 
 
 def cmd_stress(a) -> None:
@@ -357,6 +411,15 @@ def main(argv: list[str] | None = None) -> None:
     gr = sub.add_parser("graph", help="check config/graph.yaml: nodes, verified edges, stale edges, drafts")
     gr.add_argument("--drafts", action="store_true", help="list the draft edges awaiting verification")
     gr.set_defaults(fn=cmd_graph)
+    ru = sub.add_parser("rollup", help="roll raw fills up: hourly ranges and each address's daily fill stats")
+    ru.add_argument("--day", action="append", help="re-roll this UTC day (YYYY-MM-DD); repeatable")
+    ru.set_defaults(fn=cmd_rollup)
+    sub.add_parser("prune", help="delete rows past retention now (the metrics job does it daily)").set_defaults(
+        fn=cmd_prune
+    )
+    co = sub.add_parser("compact", help="rebuild a table with only the rows retention keeps, to return its space")
+    co.add_argument("table", nargs="*", help="fills, snapshots, accounts, depth (default: all)")
+    co.set_defaults(fn=cmd_compact)
     cd = sub.add_parser("candles", help="backfill daily closes for the standing series")
     cd.add_argument("--days", type=int, default=400)
     cd.set_defaults(fn=cmd_candles)
