@@ -158,7 +158,8 @@ times is skipped, and the job stops starting work before the function's limit.
 **Retention.** Raw fills are read for three things: the hourly range per market (rolled into `fill_hours`), the bot
 rule (rolled into `address_fill_days`) and the shift's replay of the last hour. They are kept 3 days. Hourly snapshots
 and account rows are kept 8 days and the 15:00 ET hour of every day forever; depth 35 days. A delete does not return
-space to Neon, so `tape compact` rebuilds a table from the rows retention keeps and swaps it in under a short lock.
+space to Neon, so a table more than 10 days past its retention is rebuilt from the rows retention keeps and swapped
+in under a short lock, by the metrics job when it has five minutes to spare or by `tape compact`.
 
 **Transfer out of the database is billed.** The database was serving 50 to 70 GB a day to the worker, almost all of
 it tables pulled into Python to be filtered there: each shift loaded the last snapshot and every address-dex pair,

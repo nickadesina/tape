@@ -215,6 +215,8 @@ def test_a_bad_hour_does_not_block_the_queue(conn, s, monkeypatch):
         return real(c, st, hour, graph)
 
     monkeypatch.setattr(metrics, "run_hour", flaky)
+    # The seeded hours are months old; keep the housekeeping from rebuilding them away mid-test.
+    monkeypatch.setattr(metrics.prune, "auto_compact", lambda *a, **k: [])
     assert len(metrics.run(conn, s, render=False)) == 3
     for _ in range(metrics.MAX_ATTEMPTS - 1):
         assert metrics.run(conn, s, render=False) == []
@@ -316,6 +318,28 @@ def test_backlog_waits_for_compact_and_compact_keeps_names(conn, s):
     # Writes still land, and the day's prune now has nothing held back.
     conn.execute("insert into fills (coin, tid, time, px, sz) values ('xyz:CRWV', 999999, now(), 30, 1)")
     conn.commit()
+    assert "needs_compact" not in prune.run(conn, s, force=True)
+
+
+def test_a_backlog_is_rebuilt_by_the_job_itself(conn, s):
+    import time
+
+    from tape import prune, rollup
+
+    now = _old_rows(conn, s, 20)
+    # Fills wait for the rollups; the snapshot tables do not.
+    assert prune.backlogged(conn, s) == ["snapshots", "accounts"]
+    rollup.address_days(conn, s, upto=now.date())
+    assert prune.backlogged(conn, s) == ["fills", "snapshots", "accounts"]
+    # Not with too little time left in the run.
+    assert prune.auto_compact(conn, s, deadline=time.monotonic() + 30) == []
+    done = prune.auto_compact(conn, s, deadline=time.monotonic() + 3600)
+    assert [d["table"] for d in done] == ["fills", "snapshots", "accounts"]
+    assert prune.backlogged(conn, s) == []
+    first = conn.execute("select min(time) t from fills").fetchone()["t"]
+    assert first >= now - timedelta(days=int(s.t("retention", "fills_days")) + 1)
+    # The hours whose rows went are marked, and the day's ordinary pass has nothing held back.
+    assert conn.execute("select count(*) n from sweeps where pruned").fetchone()["n"] > 0
     assert "needs_compact" not in prune.run(conn, s, force=True)
 
 

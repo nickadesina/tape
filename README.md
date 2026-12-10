@@ -82,7 +82,7 @@ these, plus a typecheck and build of the site.
 | `tape status` | Health at a glance: sweeps (pairs re-read and known), how stale the oldest readings are, depth, account margin, database size. |
 | `tape rollup [--day YYYY-MM-DD]` | Roll finished UTC days of fills into `address_fill_days` and `fill_hours`. The metrics job does this; the command is for backfilling. |
 | `tape prune` | Delete rows past `retention` in `config/tape.yaml`. The metrics job runs it once a day. |
-| `tape compact [table …]` | Rebuild `fills`, `snapshots`, `accounts` or `depth` with only the rows retention keeps, and swap it in. Returns the space a plain delete leaves behind; needed once after a long backlog. |
+| `tape compact [table …]` | Rebuild `fills`, `snapshots`, `accounts` or `depth` with only the rows retention keeps, and swap it in. Returns the space a plain delete leaves behind. The metrics job does this itself for a table more than 10 days past its retention. |
 | `tape stress [--day YYYY-MM-DD] [--dry-run]` | The weekly stress test: replay recent drawdowns, run every scenario, store, render, send the card. |
 | `tape stress-replay [--days N]` | Replay recorded drawdowns against recorded liquidations; prints whether the model is validated. |
 | `tape stress-release <date>` | Publish a stress run on the site after the wording review. Refuses while coverage or validation fails. |

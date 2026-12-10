@@ -9,8 +9,8 @@ as long as something reads them (config: `retention`).
 
 `run` deletes once a day. Deleting leaves the space inside the table for new
 rows; it does not hand it back. `compact` rebuilds a table with only the rows
-that are kept, which does: run it once after retention first bites (`tape
-compact`), or whenever a table has grown far past its steady size.
+that are kept, which does. The metrics job rebuilds any table that is far past
+its retention (`auto_compact`); `tape compact` does the same by hand.
 """
 
 from __future__ import annotations
@@ -185,8 +185,9 @@ def compact(conn, s: Settings, table: str) -> dict:
         conn.execute(f"drop table {old}")
         if table in ("snapshots", "accounts"):
             conn.execute(
-                f"""update sweeps set pruned = true where not pruned
-                    and not exists (select 1 from {table} t where t.hour = sweeps.hour)"""
+                """update sweeps set pruned = true where not pruned and finished_at is not null
+                    and not exists (select 1 from snapshots t where t.hour = sweeps.hour)
+                    and not exists (select 1 from accounts t where t.hour = sweeps.hour)"""
             )
         # `like` named the new indexes after the temporary table; give them the old names.
         fresh = [
@@ -209,4 +210,50 @@ def compact(conn, s: Settings, table: str) -> dict:
         conn.commit()
     out = {"table": table, "rows_kept": copied, "bytes_before": before, "bytes_after": after}
     log.info("compacted: %s", out)
+    return out
+
+
+COMPACT_MIN_S = 300  # a rebuild is not started with less than this left before the deadline
+
+
+def backlogged(conn, s: Settings, now: datetime | None = None) -> list[str]:
+    """The tables holding more than MAX_BACKLOG_DAYS beyond their retention:
+    the ones `run` leaves alone. Fills wait until the rollups have caught up,
+    so one rebuild takes them all the way down to the retention window."""
+    now = now or utcnow()
+    rules = keep_rules(conn, s, now)
+    backlog = timedelta(days=MAX_BACKLOG_DAYS)
+    out = []
+    for table in ("fills", "depth"):
+        cutoff = rules[table][1][0]
+        first = conn.execute(f"select min(time) as t from {table}").fetchone()["t"]
+        if first is None or cutoff - first <= backlog:
+            continue
+        if table == "fills" and cutoff.date() < (now - timedelta(days=int(s.t("retention", "fills_days")))).date():
+            continue
+        out.append(table)
+    daily_sql, daily_p = _daily_hour_clause(s)
+    hourly = now - timedelta(days=int(s.t("retention", "snapshot_hourly_days")))
+    for table in ("snapshots", "accounts"):
+        first = conn.execute(
+            f"""select min(hour) as t from sweeps where hour < %s and not ({daily_sql})
+                  and exists (select 1 from {table} x where x.hour = sweeps.hour)""",
+            (hourly, *daily_p),
+        ).fetchone()["t"]
+        if first is not None and hourly - first > backlog:
+            out.append(table)
+    return out
+
+
+def auto_compact(conn, s: Settings, deadline: float | None = None) -> list[dict]:
+    """Rebuild the tables that hold a backlog, while there is time for it. The
+    metrics job calls this after its hours, so an old database shrinks to its
+    steady size over the first few runs without anyone running `tape compact`."""
+    out = []
+    for table in backlogged(conn, s):
+        if deadline is not None and deadline - time.monotonic() < COMPACT_MIN_S:
+            log.info("compact %s: not enough time left in this run", table)
+            break
+        out.append(compact(conn, s, table))
+    conn.commit()
     return out

@@ -30,7 +30,9 @@ def s(monkeypatch):
     monkeypatch.setenv("DATABASE_URL_UNPOOLED", DSN)
     base = load()
     env = dataclasses.replace(base.env, database_url=DSN, chart_store="db", telegram_token=None)
-    return dataclasses.replace(base, env=env)
+    # Tests sweep the current hour whatever the minute: never "late, snapshot now".
+    tape = {**base.tape, "indexer": {**base.tape["indexer"], "sweep_finish_min": 10_000}}
+    return dataclasses.replace(base, env=env, tape=tape)
 
 
 @pytest.fixture

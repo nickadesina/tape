@@ -500,6 +500,7 @@ def _run(
             log.exception("render for %s failed", hour_key(done[-1]))
     if not explicit and not _late(deadline):
         _housekeeping(conn, "prune", lambda: prune.run(conn, s, deadline))
+        _housekeeping(conn, "compact", lambda: prune.auto_compact(conn, s, deadline))
     return done
 
 
