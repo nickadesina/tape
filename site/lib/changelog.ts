@@ -4,6 +4,17 @@
 
 export const CHANGELOG: { date: string; change: string }[] = [
   {
+    date: "2026-12-11",
+    change:
+      "Open interest is now counted on one side, as the definitions always said. Hyperliquid reports it on these " +
+      "markets as longs plus shorts: once every holder was read, known longs and known shorts each came to 0.500 of " +
+      "the reported figure in market after market. Every share of open interest published before this date (whale, " +
+      "mid, small and bot net, fresh share, crowding, imbalance, liquidation share, coverage) was therefore half of " +
+      "what its definition says, and open interest in USD was double. The stored series were rescaled by exactly " +
+      "that factor, so nothing steps at this date; charts rendered earlier keep the old scale. Coverage could not " +
+      "pass 50% before, which is why no daily chart was ever posted.",
+  },
+  {
     date: "2026-12-10",
     change:
       "The hourly snapshot now carries every known address. Since 8 November the hourly sweep had been running out of " +

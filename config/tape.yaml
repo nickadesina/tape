@@ -21,6 +21,13 @@ cohorts:
   # snapshot hour is at or after this ET hour, and used until the next one.
   recompute_hour_et: 15
 
+open_interest:
+  # Every share on the tape is of open interest counted on one side. On these
+  # markets Hyperliquid's `openInterest` is longs plus shorts: with every holder
+  # read, known longs and known shorts each come to 0.500 of it, market after
+  # market. So the reported number is divided by this.
+  sides: 2
+
 coverage:
   post_min: 0.98           # a chart without this much coverage is not posted
   # Below this the market's line is drawn dashed and its coverage printed.

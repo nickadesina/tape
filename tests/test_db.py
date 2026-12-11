@@ -28,7 +28,9 @@ MARKETS = {
 def s():
     base = load()
     env = dataclasses.replace(base.env, database_url=DSN, chart_store="db", telegram_token=None)
-    tape = {**base.tape, "events": {**base.tape["events"], "warmup_hours": 0}}
+    # The seeded open interest is one side, and no change of method falls in the seeded hours.
+    events = {**base.tape["events"], "warmup_hours": 0, "rebase_at": None}
+    tape = {**base.tape, "events": events, "open_interest": {"sides": 1}}
     return dataclasses.replace(base, env=env, tape=tape)
 
 
@@ -255,6 +257,21 @@ def _old_rows(conn, s, days_back: int):
             )
     conn.commit()
     return now
+
+
+def test_open_interest_reported_on_both_sides_is_halved(conn, s):
+    """Hyperliquid reports longs plus shorts: the same positions are twice the share of one side."""
+    seed(conn, 1)
+    one = {(r.subject, r.metric): r.value for r in metrics.run_hour(conn, s, T0)}
+    conn.rollback()
+    both = dataclasses.replace(s, tape={**s.tape, "open_interest": {"sides": 2}})
+    two = {(r.subject, r.metric): r.value for r in metrics.run_hour(conn, both, T0)}
+    conn.rollback()
+    assert two[("complex", "coverage")] == pytest.approx(2 * one[("complex", "coverage")])
+    assert two[("complex", "whale_net")] == pytest.approx(2 * one[("complex", "whale_net")])
+    assert two[("complex", "oi_usd")] == pytest.approx(one[("complex", "oi_usd")] / 2)
+    assert two[("xyz:CRWV", "funding")] == one[("xyz:CRWV", "funding")]
+    assert two[("xyz:CRWV", "mark")] == one[("xyz:CRWV", "mark")]
 
 
 def test_an_hour_whose_snapshot_is_gone_is_never_computed(conn, s):

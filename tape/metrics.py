@@ -51,13 +51,19 @@ def pending_hours(conn, limit: int = CATCH_UP_LIMIT) -> list[datetime]:
     return sorted(r["hour"] for r in rows)
 
 
-def load_ctxs(conn, hour: datetime) -> dict[str, MarketCtx]:
+def load_ctxs(conn, hour: datetime, oi_sides: float = 1.0) -> dict[str, MarketCtx]:
+    """The hour's market contexts. market_hours.oi is `openInterest` as the API
+    reports it; `oi_sides` is how many sides of the book that number counts
+    (config: open_interest.sides), and MarketCtx.oi is one side."""
     rows = conn.execute(
         """select h.coin, m.leg, h.oi, h.mark, h.oracle, h.funding from market_hours h
            join markets m on m.coin = h.coin and m.active where h.hour = %s""",
         (hour,),
     ).fetchall()
-    return {r["coin"]: MarketCtx(r["coin"], r["leg"], r["oi"], r["mark"], r["oracle"], r["funding"]) for r in rows}
+    return {
+        r["coin"]: MarketCtx(r["coin"], r["leg"], r["oi"] / oi_sides, r["mark"], r["oracle"], r["funding"])
+        for r in rows
+    }
 
 
 def load_positions(conn, hour: datetime, coins: set[str]) -> list[Position]:
@@ -269,6 +275,7 @@ def publish_definitions(conn, s: Settings) -> None:
     defs = {
         "cohorts": s.t("cohorts"),
         "coverage": s.t("coverage"),
+        "open_interest": s.t("open_interest"),
         "events": s.t("events"),
         "daily": s.t("daily"),
         "handle": s.t("handle"),
@@ -289,7 +296,7 @@ def publish_definitions(conn, s: Settings) -> None:
 
 def run_hour(conn, s: Settings, hour: datetime, graph: Graph | None = None) -> list[Row]:
     rules = CohortRules.from_config(s.t("cohorts"))
-    ctxs = load_ctxs(conn, hour)
+    ctxs = load_ctxs(conn, hour, float(s.t("open_interest", "sides")))
     positions = load_positions(conn, hour, set(ctxs))
     day = ensure_cohorts(conn, s, hour, positions, ctxs)
     ad = conn.execute(

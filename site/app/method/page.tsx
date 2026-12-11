@@ -114,7 +114,9 @@ export default async function Method() {
         </tbody>
       </table>
       <p>
-        Open interest is one side of the book. Gross notional counts both sides of an address, so fresh share and
+        Open interest is one side of the book. Hyperliquid reports it on these markets as longs plus shorts (with every
+        holder read, known longs and known shorts each come to half the reported figure), so the tape divides the
+        reported figure by two. Gross notional counts both sides of an address, so fresh share and
         crowding can exceed 100% in principle. Leg and complex values are open-interest-weighted: numerators and
         denominators are summed in USD across the markets, so long NVDA and short CRWV show up at complex level as what
         they are, a spread.

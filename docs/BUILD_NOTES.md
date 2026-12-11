@@ -166,6 +166,14 @@ computed after a later one (a backfill) writes its series only, never events or 
 The step from 14,000 pairs to every known pair is a change of method, not of positioning. `events.rebase_at` names
 the hour: for a day after it the 24h change in whale net is left empty and hourly-snapshot events are not raised.
 
+**Open interest is reported on both sides.** With every holder read, coverage settled at 0.497, and known longs and
+known shorts each came to 0.500 of `openInterest` in market after market (xyz:ANT 0.500 and 0.500, xyz:NVDA 0.500 and
+0.500, io:NVDA 0.4999); before that, in 32,272 market-hours, coverage had passed 0.52 five times. Longs can only
+equal shorts when the set of holders is complete, so the reported figure is longs plus shorts. The code and the
+method page define every share against one side, so every share published until 11 December was half its
+definition, and the 98% bar for the daily chart could not be reached. `open_interest.sides: 2` divides the reported
+figure where the metrics job reads it; migration 007 rescaled the stored series by the same factor.
+
 **Retention.** Raw fills are read for three things: the hourly range per market (rolled into `fill_hours`), the bot
 rule (rolled into `address_fill_days`) and the shift's replay of the last hour. They are kept 3 days. Hourly snapshots
 and account rows are kept 8 days and the 15:00 ET hour of every day forever; depth 35 days. A delete does not return

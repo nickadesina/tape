@@ -11,8 +11,10 @@ Definitions (also on the site's method page):
   premium            (mark - oracle) / oracle, basis points
   liquidation share  liquidated notional in the hour / open interest
 
-Open interest is one side. Gross notional counts both sides of an address's
-book, so fresh share and crowding can in principle exceed 100%.
+Open interest is one side: Hyperliquid's reported figure divided by the number
+of sides it counts (config: open_interest.sides; see metrics.load_ctxs). Gross
+notional counts both sides of an address's book, so fresh share and crowding
+can in principle exceed 100%.
 
 Leg and complex values are open-interest-notional-weighted: every numerator and
 denominator is summed in USD across the subject's markets, so a whale long NVDA
