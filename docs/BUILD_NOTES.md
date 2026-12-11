@@ -155,6 +155,17 @@ UTC day of fills is rolled up once (`address_fill_days`: fills and a holding-tim
 first-in first-out within the day and weighted by dollars), the bot rule reads the rollups, an hour that fails three
 times is skipped, and the job stops starting work before the function's limit.
 
+Unstuck, the job then did something worse for twenty minutes. Its queue was "the 72 most recent hours never
+computed", with no limit on how far back that reached, so after the last three days it went on to the evening hours
+of November that had been timing out since the 13th. The first rebuild of `snapshots` had just removed those hours,
+and 156 of them were written as zeros (140) or with an empty whale list (16), with 1,189 events to match. Migration
+006 deletes exactly those rows. The queue now stops 72 hours before the latest sweep and skips any hour whose
+snapshot rows are gone; a rebuild marks the hours it removes in the same transaction as the swap; and an hour
+computed after a later one (a backfill) writes its series only, never events or `position_since`.
+
+The step from 14,000 pairs to every known pair is a change of method, not of positioning. `events.rebase_at` names
+the hour: for a day after it the 24h change in whale net is left empty and hourly-snapshot events are not raised.
+
 **Retention.** Raw fills are read for three things: the hourly range per market (rolled into `fill_hours`), the bot
 rule (rolled into `address_fill_days`) and the shift's replay of the last hour. They are kept 3 days. Hourly snapshots
 and account rows are kept 8 days and the 15:00 ET hour of every day forever; depth 35 days. A delete does not return

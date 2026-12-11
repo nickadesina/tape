@@ -257,6 +257,60 @@ def _old_rows(conn, s, days_back: int):
     return now
 
 
+def test_an_hour_whose_snapshot_is_gone_is_never_computed(conn, s):
+    """Retention removed the rows but the flag was not set yet: computing it would publish zeros."""
+    seed(conn, 4)
+    conn.execute("update sweeps set positions = 500")
+    conn.execute("delete from snapshots where hour = %s", (T0 + timedelta(hours=1),))
+    conn.commit()
+    assert T0 + timedelta(hours=1) not in metrics.pending_hours(conn)
+    done = metrics.run(conn, s, render=False)
+    assert len(done) == 3
+    assert (
+        conn.execute("select count(*) n from series where hour = %s", (T0 + timedelta(hours=1),)).fetchone()["n"] == 0
+    )
+
+
+def test_catch_up_does_not_reach_past_the_window(conn, s):
+    seed(conn, 3)
+    old = T0 - timedelta(hours=metrics.CATCH_UP_HOURS + 5)
+    conn.execute("insert into sweeps (hour, started_at, finished_at) values (%s, %s, %s)", (old, old, old))
+    conn.commit()
+    assert old not in metrics.pending_hours(conn)
+
+
+def test_a_backfilled_hour_leaves_position_since_and_events_alone(conn, s):
+    seed(conn, 4)
+    metrics.run(conn, s, render=False)
+    since = conn.execute("select address, coin, sign, since_hour from position_since order by 1, 2").fetchall()
+    events = conn.execute("select count(*) n from events").fetchone()["n"]
+    assert since and events
+    conn.execute("delete from events")
+    conn.commit()
+    # Recompute the second hour after the fourth: its series are rewritten, nothing else moves.
+    metrics.run(conn, s, [T0 + timedelta(hours=1)], render=False)
+    assert conn.execute("select address, coin, sign, since_hour from position_since order by 1, 2").fetchall() == since
+    assert conn.execute("select count(*) n from events").fetchone()["n"] == 0
+    assert conn.execute("select count(*) n from series where hour = %s", (T0 + timedelta(hours=1),)).fetchone()["n"]
+
+
+def test_no_comparisons_across_a_change_of_method(conn, s):
+    seed(conn, 30)
+    rebase = T0 + timedelta(hours=26)
+    s2 = dataclasses.replace(s, tape={**s.tape, "events": {**s.tape["events"], "rebase_at": rebase.isoformat()}})
+    metrics.run(conn, s2, render=False)
+    # Before the break the 24h change exists and events fire; from it, for a day, neither.
+    before = conn.execute(
+        "select count(value) n from series where metric = 'whale_net_change' and hour = %s",
+        (rebase - timedelta(hours=1),),
+    ).fetchone()["n"]
+    after = conn.execute(
+        "select count(value) n from series where metric = 'whale_net_change' and hour >= %s", (rebase,)
+    ).fetchone()["n"]
+    assert before > 0 and after == 0
+    assert conn.execute("select count(*) n from events where time >= %s", (rebase,)).fetchone()["n"] == 0
+
+
 def test_prune_deletes_past_retention_once_a_day(conn, s):
     from tape import prune, rollup
     from tape.timeutil import ET

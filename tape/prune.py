@@ -184,10 +184,12 @@ def compact(conn, s: Settings, table: str) -> dict:
         conn.execute(f"alter table {new} rename to {table}")
         conn.execute(f"drop table {old}")
         if table in ("snapshots", "accounts"):
+            # In the same transaction as the swap: an hour whose rows just went
+            # must never look computable to the metrics job.
+            daily_sql, daily_p = _daily_hour_clause(s)
             conn.execute(
-                """update sweeps set pruned = true where not pruned and finished_at is not null
-                    and not exists (select 1 from snapshots t where t.hour = sweeps.hour)
-                    and not exists (select 1 from accounts t where t.hour = sweeps.hour)"""
+                f"update sweeps set pruned = true where not pruned and hour < %s and not ({daily_sql})",
+                (params[0], *daily_p),
             )
         # `like` named the new indexes after the temporary table; give them the old names.
         fresh = [

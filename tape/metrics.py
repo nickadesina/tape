@@ -24,20 +24,29 @@ from .timeutil import et_day, et_hour, hour_key, utcnow
 log = logging.getLogger("tape.metrics")
 
 CATCH_UP_LIMIT = 72
+CATCH_UP_HOURS = 72
 MAX_ATTEMPTS = 3
 
 
 def pending_hours(conn, limit: int = CATCH_UP_LIMIT) -> list[datetime]:
     """Finished sweep hours with no successful run, oldest first. An hour that
     has failed (or been cut off) MAX_ATTEMPTS times is left out: one bad hour
-    must not hold up every hour behind it. `tape metrics --hour` still runs it."""
+    must not hold up every hour behind it. `tape metrics --hour` still runs it.
+
+    Only the CATCH_UP_HOURS before the latest sweep are caught up. An older
+    hour that was never computed stays a gap: its cohorts cannot be rebuilt as
+    they were, and retention may already have taken its snapshot. An hour
+    whose snapshot rows are gone is never computed, whatever its flags say:
+    the result would be a row of zeros."""
     rows = conn.execute(
         """select s.hour from sweeps s
            left join runs r on r.job = 'metrics' and r.key = to_char(s.hour at time zone 'UTC', 'YYYY-MM-DD"T"HH24"Z"')
            where s.finished_at is not null and not s.pruned
+             and s.hour > (select max(hour) from sweeps where finished_at is not null) - make_interval(hours => %s)
+             and (coalesce(s.positions, 0) = 0 or exists (select 1 from snapshots p where p.hour = s.hour))
              and (r.job is null or (r.ok is not true and r.attempts < %s))
            order by s.hour desc limit %s""",
-        (MAX_ATTEMPTS, limit),
+        (CATCH_UP_HOURS, MAX_ATTEMPTS, limit),
     ).fetchall()
     return sorted(r["hour"] for r in rows)
 
@@ -157,11 +166,22 @@ def compute_cohorts(
     )
 
 
+def rebase_at(s: Settings) -> datetime | None:
+    """The hour the snapshot last changed what it covers (config), if any.
+    Comparisons across it measure the change of method, not the market."""
+    v = s.t("events").get("rebase_at")
+    if not v:
+        return None
+    return v if isinstance(v, datetime) else datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+
+
 def is_warm(conn, s: Settings, hour: datetime) -> bool:
     first = conn.execute("select min(finished_at) as t from sweeps where finished_at is not null").fetchone()["t"]
     if first is None:
         return False
-    return hour >= first + timedelta(hours=float(s.t("events", "warmup_hours")))
+    rebase = rebase_at(s)
+    start = max(first, rebase) if rebase and hour >= rebase else first
+    return hour >= start + timedelta(hours=float(s.t("events", "warmup_hours")))
 
 
 def snapshot_events(
@@ -299,6 +319,16 @@ def run_hour(conn, s: Settings, hour: datetime, graph: Graph | None = None) -> l
             (hour - timedelta(hours=24),),
         )
     }
+    rebase = rebase_at(s)
+    if rebase and hour - timedelta(hours=24) < rebase <= hour:
+        prev = {}  # no 24h change across a change of method
+    # A backfill: a later hour is already computed. It gets its series and
+    # nothing else: position_since describes the latest hour, and an event
+    # about last week is not an event.
+    backfill = (
+        conn.execute("select 1 from series where hour > %s and coverage is not null limit 1", (hour,)).fetchone()
+        is not None
+    )
     inp = HourInputs(
         ctxs=ctxs,
         positions=positions,
@@ -318,7 +348,8 @@ def run_hour(conn, s: Settings, hour: datetime, graph: Graph | None = None) -> l
             for r in rows:
                 cp.write_row((r.subject, r.metric, hour, r.value, r.coverage))
 
-    update_position_since(conn, hour)
+    if not backfill:
+        update_position_since(conn, hour)
     tops = top_positions(inp, n=int(s.t("cohorts", "whale_count")))
     with conn.cursor() as cur:
         cur.execute("delete from top_positions where hour = %s or hour < %s", (hour, hour - timedelta(days=2)))
@@ -339,13 +370,14 @@ def run_hour(conn, s: Settings, hour: datetime, graph: Graph | None = None) -> l
                         None,
                     )
                 )
-        cur.execute(
-            """update top_positions t set since_hour = ps.since_hour from position_since ps
-               where t.hour = %s and ps.address = t.address and ps.coin = t.coin""",
-            (hour,),
-        )
+        if not backfill:
+            cur.execute(
+                """update top_positions t set since_hour = ps.since_hour from position_since ps
+                   where t.hour = %s and ps.address = t.address and ps.coin = t.coin""",
+                (hour,),
+            )
 
-    if is_warm(conn, s, hour):
+    if not backfill and is_warm(conn, s, hour):
         evs = snapshot_events(conn, s, hour, positions, ctxs, whales)
         er = EventRules.from_config(s.t("events"))
         by_coin: dict[str, dict[str, float | None]] = defaultdict(dict)
@@ -371,7 +403,7 @@ def run_hour(conn, s: Settings, hour: datetime, graph: Graph | None = None) -> l
                 "insert into series (subject, metric, hour, value, coverage) values (%s, %s, %s, %s, null)",
                 [(x.subject, x.metric, hour, x.value) for x in stats],
             )
-    if loop_events and is_warm(conn, s, hour):
+    if loop_events and not backfill and is_warm(conn, s, hour):
         n = insert_events(conn, loop_events)
         if n:
             log.info("%s: %d standing-series events", hour_key(hour), n)

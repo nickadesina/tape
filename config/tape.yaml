@@ -43,6 +43,11 @@ events:
   # Alerts are held for this many hours after the first sweep so the bootstrap
   # (every position looks new) does not page the operator.
   warmup_hours: 24
+  # The hour the snapshot last changed what it covers. Comparisons across it
+  # (a position "appearing", a 24h change in whale net) measure the change of
+  # method, so the warm-up starts again here and the 24h change is left empty.
+  # 2026-12-10 22:00 UTC: from about 14,000 pairs to every known pair.
+  rebase_at: "2026-12-10T22:00:00Z"
 
 indexer:
   info_weight_per_minute: 1200   # Hyperliquid's published per-IP limit
